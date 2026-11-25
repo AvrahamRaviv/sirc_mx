@@ -67,10 +67,11 @@
     "bias_round": "half_up",
     "in_exp_bits": 4,
     "in_exp_mode": "infer",
-    "in_exp_anchor": "min",
+    "in_exp_anchor": "max",
     "static_shift_bits": 7,
     "in_mode": "int",
-    "in_int_scale": "free"
+    "in_int_scale": "free",
+    "w_exp_bits": 1
    }
   },
   "convT_plain": {
@@ -176,7 +177,7 @@
   "isolated": true
  },
  "ptq": false,
- "_comment": "mx_config_npe_hw_exact.json + xblock_accum ['w_exp_bits=1', 'in_exp_anchor=max']; hw_grids from gen_hw_grids.py (lib calibrate_hw_grids, seeds 1-8, not the test seed 0)",
+ "_comment": "mx_config_npe_hw_exact.json + xblock_accum ['w_exp_bits=1', 'in_exp_anchor=max'] (also groups ['input_layer']); hw_grids from gen_hw_grids.py (lib calibrate_hw_grids, seeds 1-8, not the test seed 0)",
  "hw_grids": {
   "conv_oc_gain": {
    "e_layer_min": -21,

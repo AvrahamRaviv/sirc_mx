@@ -7,6 +7,9 @@ calibrates; it reads these values.
         --set out_window=infer out_round=nearest pla=infer pla_bias=pre e_layer_min=null \
         --cases conv_prelu conv_relu
 
+--set-groups G...: the same --set overrides in those groups' xblock_accum too
+(e.g. input_layer, so a whole-config change reaches the first layer).
+
 For each case: build the same layer(s) main_ALG builds, replace them with the
 lib's MXQuantizer, run the lib's calibrate_hw_grids on inputs from seeds
 --seeds (never the test seed 0), export_hw_grids, store the entry under the
@@ -70,16 +73,23 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--set", nargs="*", default=[],
                     help="xblock_accum key=value overrides (null/true/false/int)")
+    ap.add_argument("--set-groups", nargs="*", default=[],
+                    help="groups whose xblock_accum gets the same --set overrides")
     ap.add_argument("--cases", nargs="+", required=True)
     ap.add_argument("--seeds", default="1-8", help="calibration seeds, a-b")
     args = ap.parse_args()
 
     base = args.base if os.path.isabs(args.base) else os.path.join(_HERE, args.base)
     raw = json.load(open(base))
-    xa = raw["mx_specs"]["xblock_accum"]
+    blocks = [raw["mx_specs"]["xblock_accum"]]
+    for g in args.set_groups:
+        if g not in raw.get("groups", {}) or "xblock_accum" not in raw["groups"][g]:
+            raise SystemExit(f"--set-groups: {base} has no group {g!r} with an xblock_accum")
+        blocks.append(raw["groups"][g]["xblock_accum"])
     for kv in args.set:
         k, v = kv.split("=", 1)
-        xa[k] = _value(v)
+        for xa in blocks:
+            xa[k] = _value(v)
     raw.pop("hw_grids", None)
     lo, hi = (int(t) for t in args.seeds.split("-"))
     seeds = list(range(lo, hi + 1))
@@ -95,7 +105,8 @@ def main():
     finally:
         os.remove(tmp)
     raw["hw_grids"] = {n: grids_for(n, cfg, seeds) for n in args.cases}
-    raw["_comment"] = (f"{os.path.basename(base)} + xblock_accum {args.set}; "
+    groups = f" (also groups {args.set_groups})" if args.set_groups else ""
+    raw["_comment"] = (f"{os.path.basename(base)} + xblock_accum {args.set}{groups}; "
                        f"hw_grids from gen_hw_grids.py (lib calibrate_hw_grids, "
                        f"seeds {args.seeds}, not the test seed 0)")
     with open(out, "w") as f:

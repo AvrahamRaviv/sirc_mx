@@ -23,7 +23,7 @@ conv), and **warp**.
 | `mx_config_npe_e4.json` | `mx_config_dof.json` with `scale_bits: 4`, the NPE exponent width |
 | `mx_config_npe_e4_pla.json` | npe_e4 + output window + PLA in HW bin form, `hw_grids` for `conv_prelu`, `conv_relu`, `conv_prelu_negb` |
 | `mx_config_npe_hw_exact.json` (+ `_nearest`, `_in`) | the lib's HW-exact switches M1-M8 (from `mx_config_dof_run_hw_exact.json`) with `hw_grids` for the conv cases; `_nearest`: mantissa round to nearest (the truncate share); `_in`: first-layer integer input (`in_mode int`, POT scale) |
-| `mx_config_npe_hw_exact_se1.json` | npe_hw_exact + SE=1 weights (`w_exp_bits: 1`, `in_exp_anchor: "max"`), `hw_grids` for `conv_oc_gain`, `conv3x3_p0_bias`, `conv_prelu` ("SE=1 weights" below) |
+| `mx_config_npe_hw_exact_se1.json` | npe_hw_exact + SE=1 weights (`w_exp_bits: 1`, `in_exp_anchor: "max"`, in the global block and the `input_layer` group: `gen_hw_grids.py --set-groups input_layer`), `hw_grids` for `conv_oc_gain`, `conv3x3_p0_bias`, `conv_prelu` ("SE=1 weights" below) |
 | `gen_hw_grids.py` | writes a config's `hw_grids` from an OFFLINE lib calibration on seeds 1-8 (never the test seed). The sim itself never calibrates |
 | `main.py` | runs both sides, compares the shared taps in order, names the first that differs |
 | `infer_dof/` | not the sim: one framework config per DOF inference experiment, to make its HW grids from (its `README.md`) |

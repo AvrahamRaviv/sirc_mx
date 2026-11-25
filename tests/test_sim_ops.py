@@ -1561,16 +1561,45 @@ def test_se1_pack_rerounds_low_blocks_at_code_0():
     assert bool((h["hw_w_exp"][low][:, 0] == 0).all())
 
 
-def test_se1_max_anchor_gaps_measured():
-    """Not SE=1: in_exp_anchor 'max' itself. conv3x3_p0_bias: a test-input
-    activation block one code above the calibrated top, which the lib clamps
-    (ALG code 1 + 15 above e_base_a) and their quantizer wraps to code 0."""
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "max-anchor gap (L67 Q1, with the co-manager): not SE=1 but in_exp_anchor "
+    "'max' itself; a test-input activation block one code above the calibrated "
+    "top, which the lib clamps and their quantizer wraps to code 0"))
+def test_se1_conv3x3_p0_bias_bit_exact():
+    """SE=1 weights on conv3x3_p0_bias (non-zero bias): ALG == HW bit-exact.
+    strict: it turns red the day the gap closes, so the mark comes off."""
     c = C.build("conv3x3_p0_bias")
     a, h = ALG.run(c, SE1), HW.run(c, SE1)
-    assert not bool((a["out"] == h["out"]).all())
-    top = SE1["hw_grids"]["conv3x3_p0_bias"]["e_base_a"] + 15 + 127
-    wrapped = (h["hw_a_exp"].reshape(a["a_exp"].shape) == 0) & (a["a_exp"] == top)
-    assert bool(wrapped.any())
+    assert torch.equal(a["out"], h["out"])
+
+
+def test_gen_hw_grids_set_groups(tmp_path):
+    """--set-groups puts the --set overrides in that group's xblock_accum too
+    (the global block keeps them), and names a group the base lacks."""
+    out = tmp_path / "out.json"
+    p = _cli("gen_hw_grids.py", "--base", "mx_config_npe_hw_exact.json",
+             "--out", str(out), "--set", "w_exp_bits=1", "in_exp_anchor=max",
+             "--set-groups", "input_layer", "--cases", "conv1x1")
+    assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
+    raw = json.loads(out.read_text())
+    for xa in (raw["mx_specs"]["xblock_accum"],
+               raw["groups"]["input_layer"]["xblock_accum"]):
+        assert (xa["w_exp_bits"], xa["in_exp_anchor"]) == (1, "max")
+    base = json.load(open(os.path.join(_ROOT, "configs", "mx_config_npe_hw_exact.json")))
+    assert raw["groups"]["convT_plain"] == base["groups"]["convT_plain"]
+    p = _cli("gen_hw_grids.py", "--base", "mx_config_npe_hw_exact.json",
+             "--out", str(out), "--set", "w_exp_bits=1", "--set-groups", "nope",
+             "--cases", "conv1x1")
+    assert p.returncode == 1
+    assert "has no group 'nope' with an xblock_accum" in p.stderr
+
+
+def test_se1_config_sets_the_input_layer_group():
+    """mx_config_npe_hw_exact_se1.json is SE=1 in the input_layer group too,
+    as its README row says."""
+    xa = json.load(open(os.path.join(_ROOT, "configs", "mx_config_npe_hw_exact_se1.json")))[
+        "groups"]["input_layer"]["xblock_accum"]
+    assert (xa["w_exp_bits"], xa["in_exp_anchor"]) == (1, "max")
 
 
 @pytest.mark.parametrize("case,why", [
