@@ -23,6 +23,7 @@ conv), and **warp**.
 | `mx_config_npe_e4.json` | `mx_config_dof.json` with `scale_bits: 4`, the NPE exponent width |
 | `mx_config_npe_e4_pla.json` | npe_e4 + output window + PLA in HW bin form, `hw_grids` for `conv_prelu`, `conv_relu`, `conv_prelu_negb` |
 | `mx_config_npe_hw_exact.json` (+ `_nearest`, `_in`) | the lib's HW-exact switches M1-M8 (from `mx_config_dof_run_hw_exact.json`) with `hw_grids` for the conv cases; `_nearest`: mantissa round to nearest (the truncate share); `_in`: first-layer integer input (`in_mode int`, POT scale) |
+| `mx_config_npe_hw_exact_se1.json` | npe_hw_exact + SE=1 weights (`w_exp_bits: 1`, `in_exp_anchor: "max"`), `hw_grids` for `conv_oc_gain`, `conv3x3_p0_bias`, `conv_prelu` ("SE=1 weights" below) |
 | `gen_hw_grids.py` | writes a config's `hw_grids` from an OFFLINE lib calibration on seeds 1-8 (never the test seed). The sim itself never calibrates |
 | `main.py` | runs both sides, compares the shared taps in order, names the first that differs |
 | `infer_dof/` | not the sim: one framework config per DOF inference experiment, to make its HW grids from (its `README.md`) |
@@ -320,6 +321,51 @@ Result: conv cases bit-exact (float and integer input), PLA cases bit-exact
 against the bins stand-in, first layer bit-exact without bias. With a bias a
 per-channel constant <= 2^-16 is left: the lib's first-layer accumulator
 grid is finer than HW's, so the bias rounds on another grid.
+
+## SE=1 weights (`w_exp_bits`)
+
+`xblock_accum.w_exp_bits` (None = `in_exp_bits`; an int in 1..`in_exp_bits`;
+needs the register on) is the width of the weight shared-exponent register;
+the activations keep `in_exp_bits`. With `w_exp_bits: 1` (SE=1) every weight
+block sits on code 0 or 1 above `e_base_w` = top block exponent - 1. Set, it
+also means:
+- Weights round once: a block below `e_base_w` re-rounds from the float
+  weight at the code-0 step (`mx_fixed_point_hw.reround_low_blocks`), not
+  from its MX value (two roundings, `clamp_block_exp`). The activations keep
+  the two roundings (L69).
+- A weight block above the top raises in eval in both `overflow` modes; with
+  `in_exp_anchor: "min"` the span check raises naming `in_exp_anchor "max"`
+  (weights are offline: the max anchor is the only one SE=1 can hold).
+- Filters the register zeroes (non-zero, all codes 0) are counted
+  (`MXConv2dHW.w_zeroed`) and logged once per layer; they output their bias.
+- A layer of such a group off the HW conv path (grouped conv, grouped or
+  plain convT, linear) is refused at `quant()`.
+
+HW side: `main_HW.hw_format` keeps the activations' `mx-e4bm8`; their
+quantizer runs, then `main_HW.pack_se_weight` repacks the weight into that e4
+container (codes 0..1 above the config's `e_base_w`; a block below at code 0,
+its mantissas truncated as their quantizer does). Refused: SE weights on
+depthwise conv and on convT (`gen_hw_grids.py` writes conv grids only, L62),
+and a grid without `e_base_a` / `e_base_w`.
+
+Result (`main.py --config mx_config_npe_hw_exact_se1.json --backend python`,
+2026-11-25): `conv_oc_gain` bit-exact; `conv3x3_p0_bias` not (960 of 1216
+outputs, up to 1.02), and `conv_prelu` refused by the PLA grid check. Both
+come from `in_exp_anchor: "max"`, not from SE=1 (the same run with e4
+weights and `"max"` differs the same way): a test-input activation block
+one code above the calibrated top, which the lib clamps and their quantizer
+wraps; and `e_layer_min` above HW's accumulator grid `-(x_cal + w_cal)`, so
+the bias and the PLA bins sit on another grid than theirs.
+
+Decision (owner 2026-11-25): SE=1 weights are tested first, on today's
+behaviour. The per-OC free scale (an int8 multiplier per output channel in
+the PCU, one shift per tensor) is deferred, not rejected: measured on a
+BN-folded resnet18 proxy (L68), weight SQNR SE=1 per tensor 31.8 dB, SE=1 +
+per-OC scale 40.8 dB, MX e4 40.8 dB, INT8 per-OC 37.8 dB. Rejected for now:
+plain INT8 per-OC weights (deferred by the owner 2026-11-10; 3 dB under
+SE=1 + per-OC scale), a per-OC shift (QA Q3 gives one shift per tensor; it
+only rescues filters below max/2^7) and an e1 HW format (their observer and
+quantizer cannot make SE=1: the sim repacks their e4 container instead).
 
 ## Config
 

@@ -32,7 +32,9 @@ def _expand(code, axis, n, bs=C.BS):
     return (code.double() - 127).repeat_interleave(bs, dim=axis).narrow(axis, 0, n)
 
 
-@pytest.mark.parametrize("name", C.select("conv"))
+# conv_oc_gain is left out: its small filters (gain 0.025) put products below
+# the default config's fixed grid 2^-20, which this check assumes holds them.
+@pytest.mark.parametrize("name", [n for n in C.select("conv") if "w_gain" not in C.CASES[n]])
 def test_conv_acc_from_taps(name):
     case = C.build(name)
     t = ALG.run(case)
@@ -1514,3 +1516,75 @@ def test_hw_vs_alg_check_fails_on_a_key_error_inside_the_warp(tmp_path, module, 
     assert p.returncode == 1, p.stdout[-2000:] + p.stderr[-2000:]
     assert "KeyError: 'injected'" in p.stderr
     assert "skipped" not in p.stdout
+
+
+# --- SE=1 weights (xblock_accum.w_exp_bits 1): both sides from one config ------
+
+SE1 = SC.load_config("mx_config_npe_hw_exact_se1.json")
+
+
+def _dequant_hw_w(t, n):
+    """Their weight values: mantissa * 2^(code - w_cal), per filter [O, n]."""
+    v = t["hw_w_mant"].double() * 2.0 ** (t["hw_w_exp"].double().unsqueeze(-1)
+                                          - int(t["w_cal"]))
+    return v.reshape(v.shape[0], -1)[:, :n]
+
+
+def test_se1_conv_bit_exact_and_two_weight_codes():
+    """conv_oc_gain (filters spread 40x): both sides bit-exact; HW weight
+    codes 0..1 in their e4 container, the same values as ALG's weight; the
+    activations keep their 16 codes; e4 bit-exact too."""
+    c = C.build("conv_oc_gain")
+    a, h = ALG.run(c, SE1), HW.run(c, SE1)
+    assert HW.hw_format(SE1) == ("mx-e4bm8", 32)
+    assert bool((a["out"] == h["out"]).all())
+    assert set(h["hw_w_exp"].unique().tolist()) == {0, 1}
+    assert int(h["hw_a_exp"].max()) > 1
+    w = a["w_int"].reshape(8, -1).double() * 2.0 ** (
+        a["w_exp"].double().repeat_interleave(C.BS, 1)[:, :a["w_int"][0].numel()] - 127 - 6)
+    assert torch.equal(_dequant_hw_w(h, w.shape[1]), w)
+    e4 = C.build("conv_oc_gain")
+    assert bool((ALG.run(e4, HWX)["out"] == HW.run(e4, HWX)["out"]).all())
+
+
+def test_se1_pack_rerounds_low_blocks_at_code_0():
+    """A block below e_base_w: their quantizer wraps its code (& 0xF);
+    pack_se_weight puts it at code 0, mantissas w * 2^w_cal truncated."""
+    c = C.build("conv_oc_gain")
+    h = HW.run(c, SE1)
+    w_cal = int(h["w_cal"])
+    w = c["w"].reshape(8, -1).double() * 2.0 ** w_cal
+    low = w.reshape(8, -1)[:, :C.BS].abs().amax(1) < 2 ** 6       # first block per filter
+    assert bool(low.any())
+    want = torch.trunc(w[low][:, :C.BS])
+    assert torch.equal(h["hw_w_mant"][low][:, 0].double(), want)
+    assert bool((h["hw_w_exp"][low][:, 0] == 0).all())
+
+
+def test_se1_max_anchor_gaps_measured():
+    """Not SE=1: in_exp_anchor 'max' itself. conv3x3_p0_bias: a test-input
+    activation block one code above the calibrated top, which the lib clamps
+    (ALG code 1 + 15 above e_base_a) and their quantizer wraps to code 0."""
+    c = C.build("conv3x3_p0_bias")
+    a, h = ALG.run(c, SE1), HW.run(c, SE1)
+    assert not bool((a["out"] == h["out"]).all())
+    top = SE1["hw_grids"]["conv3x3_p0_bias"]["e_base_a"] + 15 + 127
+    wrapped = (h["hw_a_exp"].reshape(a["a_exp"].shape) == 0) & (a["a_exp"] == top)
+    assert bool(wrapped.any())
+
+
+@pytest.mark.parametrize("case,why", [
+    ("conv_prelu", "accumulator grid"),
+    ("convt_k4_s2", "w_exp_bits"),
+])
+def test_se1_hw_refusals(case, why):
+    with pytest.raises(NotImplementedError, match=why):
+        HW.run(C.build(case), SE1)
+
+
+def test_se1_hw_refuses_depthwise():
+    c = C.build("conv1x1")
+    c["w"] = c["w"][:4, :1]
+    c["params"]["groups"] = 4
+    with pytest.raises(NotImplementedError, match="w_exp_bits"):
+        HW.run(c, SE1)

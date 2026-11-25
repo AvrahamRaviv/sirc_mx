@@ -696,11 +696,12 @@ def _config_specs():
 
 
 HW_EXACT_CONFIGS = ["mx_config_dof_run_hw_exact.json", "mx_config_npe_hw_exact.json",
-                    "mx_config_npe_hw_exact_in.json", "mx_config_npe_hw_exact_nearest.json"]
+                    "mx_config_npe_hw_exact_in.json", "mx_config_npe_hw_exact_nearest.json",
+                    "mx_config_npe_hw_exact_se1.json"]
 
 
 def test_window_saturates_only_in_hw_exact_configs():
-    """The four HW-exact configs raise on overflow except the window, which
+    """The HW-exact configs raise on overflow except the window, which
     saturates as HW; every other config keeps the default (no key)."""
     specs = _config_specs()
     assert len(specs) > 30 and all(n in specs for n in HW_EXACT_CONFIGS)

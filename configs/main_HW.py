@@ -7,7 +7,8 @@ file only wires it in: it builds their layer, calls their calibration and
 forward, and taps what their code produced (via a forward pre-hook and
 pass-through wrappers on their module functions - no logic of theirs is
 reimplemented). Status: conv (dense, depthwise), convT and warp
-wired in.
+wired in; SE weights (xblock_accum w_exp_bits) on dense conv only
+(`pack_se_weight`).
 
 Same interface as main_ALG:
 
@@ -228,6 +229,56 @@ def _pla_bins_standin(taps, pla, layer, engine, mx_a):
     tap(taps, "out_bins", out * 2.0 ** -layer.output_scale_log2)
 
 
+# --- SE weights (xblock_accum.w_exp_bits) --------------------------------------
+# The weight shared-exponent register keeps 2^w_exp_bits codes above the
+# config's e_base_w (SE=1: codes 0, 1), packed into their e4 container
+# (mx-e4bm8: hw_format keeps in_exp_bits, the activations' register).
+
+def w_exp_bits(cfg):
+    """xblock_accum.w_exp_bits of the config, or None."""
+    xa = cfg["mx_specs"].get("xblock_accum")
+    bits = xa.get("w_exp_bits") if isinstance(xa, dict) else None
+    return None if bits is None else int(bits)
+
+
+def _refuse_w_exp_bits(cfg, what):
+    if w_exp_bits(cfg) is not None:
+        raise NotImplementedError(
+            f"HW {what}: the config sets xblock_accum w_exp_bits; the sim packs SE "
+            f"weights on dense conv only")
+
+
+def pack_se_weight(engine, w_bits, bs, m_off):
+    """Their MX weight with a `w_bits` shared-exponent register (codes 0 ..
+    2^w_bits - 1 above the calibrated base), packed into their container.
+
+    Their mx_weight_quantizer gives each block of w * 2^w_cal the code
+    floor(log2 max|block|) - m_off, masked to the container (a code below 0
+    wraps). Here, independently of the lib: a block whose code is below 0
+    (or all zero) sits at code 0, its mantissas w * 2^w_cal truncated toward
+    zero, as their quantizer does at shift 0; blocks in range keep their
+    quantizer's codes and mantissas. A code above the top is refused: the
+    register cannot hold it (the lib raises too)."""
+    mx = engine.mx_weight
+    O = mx.data.shape[0]
+    w = engine.weight.detach().reshape(O, -1) * 2.0 ** int(mx.calibrate_offset)
+    w = torch.nn.functional.pad(w, (0, mx.data.shape[1] * bs - w.shape[1]))
+    blocks = w.view(O, -1, bs)
+    amax = blocks.abs().amax(-1)
+    code = torch.where(amax > 0, torch.floor(torch.log2(amax.clamp(min=1e-38))) - m_off,
+                       torch.full_like(amax, -1)).int()
+    top = (1 << w_bits) - 1
+    if bool((code > top).any()):
+        raise ValueError(
+            f"HW weight register: block code {int(code.max())} > {top} "
+            f"(w_exp_bits {w_bits}); the config's e_base_w is below the weights' top")
+    low = code < 0
+    data = torch.where(low.unsqueeze(-1), blocks.int(), mx.data)
+    return dataclasses.replace(mx, shared_exp=torch.where(low, torch.zeros_like(mx.shared_exp),
+                                                          mx.shared_exp),
+                               data=data)
+
+
 def _hw_setup(case, cfg, x, w_conv):
     """Their format and calibration for one conv-family layer -> dict
     {qp, acc_bits, s_shift, cal_src}.
@@ -285,7 +336,8 @@ def _run_hw_layer(layer, engine, case, hw, pla=None):
     it if its op needs that). Returns {out_raw, mx_a (the MX input their
     engine got), lines (every bcu p_sum, call order), canvas (every
     pad_dilate_streams result: the activation streams after their geometry
-    zeros)}."""
+    zeros)}. hw["w_exp_bits"] set: their MX weight is repacked into that
+    register (pack_se_weight) after calibrate()."""
     w, b = case["w"], case["b"]
     # their Calibrated* layers don't forward acc_bit_width; the engine keeps it
     # as an attribute and passes it to bcu
@@ -294,6 +346,9 @@ def _run_hw_layer(layer, engine, case, hw, pla=None):
         engine.weight.copy_(w)
         engine.bias.copy_(b if b is not None else torch.zeros_like(engine.bias))
     layer.calibrate()
+    if hw.get("w_exp_bits") is not None:
+        engine.mx_weight = pack_se_weight(engine, hw["w_exp_bits"], hw["qp"].block_size,
+                                          mantissa_offset(hw["qp"].mx_type))
     if pla is not None:                 # their one-bin PCU, as it is today
         engine.load_c_struct(_pla_single(pla, engine.bias.numel()))
     elif hw["s_shift"]:                 # their Cstruct.shift = the static shift
@@ -365,6 +420,9 @@ def conv(case, cfg, taps):
     two's-complement wrap, PCU round half up + 24-bit clamp), so their integer
     taps carry an `hw_` prefix and are not compared to ALG's; `out` is.
 
+    xblock_accum.w_exp_bits, dense only: their MX weight is repacked into
+    that register (pack_se_weight), from the config's e_base_w.
+
     Taps: _tap_hw; PLA cases add the bins stand-in (_pla_bins_standin).
     """
     w, p = case["w"], case["params"]
@@ -373,7 +431,14 @@ def conv(case, cfg, taps):
     groups = p.get("groups", 1)
     geo = dict(kernel_size=(kH, kW), stride=p["stride"], padding=p["padding"],
                dilation=p["dilation"])
+    if groups != 1:
+        _refuse_w_exp_bits(cfg, f"conv groups {groups}")
     hw = _hw_setup(case, cfg, case["x"], w)
+    hw["w_exp_bits"] = w_exp_bits(cfg)
+    if hw["w_exp_bits"] is not None and hw["cal_src"] != "config":
+        raise SystemExit(f"{os.path.basename(cfg['file'])}: hw_grids "
+                         f"{SC.grid_key(cfg, case)!r} lacks e_base_a / e_base_w; SE "
+                         f"weights pack above the config's e_base_w")
     if groups == 1:
         layer = CalibratedMXConv2d(Cin, O, qparams=hw["qp"], **geo)
         engine = layer.mx_conv
@@ -427,6 +492,7 @@ def convt(case, cfg, taps):
     zero insert and pad, [B, Cin, H', W'], int) and x_dil_exp (its
     per-element exponents; the inserted zeros carry 0).
     """
+    _refuse_w_exp_bits(cfg, "convT (gen_hw_grids writes conv grids only, L62)")
     if case.get("act"):
         raise NotImplementedError(
             f"HW convT: an activation ({case['act']['kind']}); the sim folds one "

@@ -91,6 +91,12 @@ CASES = {
                          act=("prelu", (0.0,) * 8)),
     "conv_prelu_negb": dict(op="conv", x=(1, 16, 6, 40), w=(8, 16, 3, 3), bias=-1,
                             act=("prelu", (0.0, 0.25, 0.1, 1.0, 0.5, 0.05, 0.3, 0.2))),
+    # --- conv, filters spread by a per-OC gain (w_gain, not powers of two) -----
+    # 40x from the first filter to the last: SE=1 weights (xblock_accum
+    # w_exp_bits 1, mx_config_npe_hw_exact_se1.json) re-round the small
+    # filters at the register's code 0, where e4 keeps their own exponent.
+    "conv_oc_gain": dict(op="conv", x=(1, 16, 6, 40), w=(8, 16, 3, 3), padding=1,
+                         bias=True, w_gain=(1.0, 0.6, 0.35, 0.2, 0.12, 0.07, 0.04, 0.025)),
     # --- convT (HW: quantize compact, zero-insert, then a stride-1 conv) --------
     "convt_k3_s2":  dict(op="convt", x=(1, 4, 5, 16), w=(4, 8, 3, 3), stride=2,
                          padding=1, output_padding=1),
@@ -180,6 +186,9 @@ def build(name, seed=0, x_frac=None):
     if case["op"] in ("conv", "convt"):
         w_shape = spec.pop("w")
         case["w"] = torch.randn(w_shape, generator=gen) * 0.1
+        gain = spec.pop("w_gain", None)     # per output channel (conv only)
+        if gain is not None:
+            case["w"] = case["w"] * torch.tensor(gain).view(-1, 1, 1, 1)
         bias = spec.pop("bias", False)      # True, or -1: all-negative bias
         if bias:
             o = w_shape[0] if case["op"] == "conv" else w_shape[1]

@@ -37,7 +37,9 @@ from fixed_point.mx_fixed_point_hw import (hw_fxp_conv2d, resolve_out_window_bit
                                            clamp_block_exp, floor_log2, in_exp_on,
                                            dilate_input, PLAParams, pla_bins, pla_multipliers,
                                            block_exp_range, check_block_exp,
-                                           check_static_shift, int_input)
+                                           check_static_shift, int_input,
+                                           weight_exp_bits, WEIGHT_ANCHOR_HINT,
+                                           reround_low_blocks, zeroed_filters)
 
 # Activations PLA can fold into the PCU multiply: two segments split at 0.
 PLA_ACTS = (nn.PReLU, nn.LeakyReLU, nn.ReLU)
@@ -266,7 +268,9 @@ class MXConv2dHW(MXConv2d):
         ['out_window'] saturates the window to the HW value, +-127 * 2^15 for
         int8/4b, instead), `bias_round` 'half_up',
         `in_exp_anchor` 'min' (register base at the min non-zero block, eval
-        only; train stays max-anchored), `static_shift_bits` (range check of
+        only; train stays max-anchored), `w_exp_bits` (the weight register
+        width, e.g. SE=1: weights then round once, and a span violation
+        raises in eval), `static_shift_bits` (range check of
         the PCU static shift), `in_mode` 'int' (per-tensor int8 input, the
         first layer: q = round(x / in_scale), the scale folded into the
         weights, conv(q, W * s) == conv(q * s, W)).
@@ -278,18 +282,20 @@ class MXConv2dHW(MXConv2d):
 
     def weight_exp_base(self):
         """Weight SE base: config value, else max block exp of the weights
-        minus (2^in_exp_bits - 1). None when in_exp_bits is unset."""
+        minus (2^w_bits - 1), w_bits = `weight_exp_bits` (w_exp_bits, else
+        in_exp_bits). None when in_exp_bits is unset."""
         if self.e_base_w is not None:
             return int(self.e_base_w)
         if self._last_e_base_w is not None:
             return int(self._last_e_base_w)
         cfg = _get_xblock_cfg(self)
-        bits = cfg.get("in_exp_bits")
+        bits = weight_exp_bits(cfg)
+        # the weight the register sees: in_mode 'int' folds the input scale in
+        w = self._hw_weight() * self._in_weight_scale()
         if bits is not None and cfg.get("in_exp_anchor", "max") == "min":
-            w = self._hw_weight() * self._in_weight_scale()
             return block_exp_range(w, self.mx_specs['block_size'],
                                    cfg.get("weight_blockify", "channel"))[0]
-        e = floor_log2(float(self.weight.detach().abs().max()))
+        e = floor_log2(float(w.detach().abs().max()))
         return None if bits is None or e is None else e - ((1 << int(bits)) - 1)
 
     def _in_weight_scale(self):
@@ -326,6 +332,8 @@ class MXConv2dHW(MXConv2d):
         self.e_base_a = None            # input SE base (in_exp_bits; calibrated)
         self.e_base_w = None            # weight SE base; None = from the weights
         self.in_scale = None            # in_mode 'int': input scale (calibrated)
+        self.w_zeroed = None            # w_exp_bits: filters quantized to all zero (eval)
+        self._w_zeroed_logged = False
         self._last_e_base_w = None
         self._in_exp_cut_life = [0, 0]  # a, w elements changed by the SE register
         # Where each grid came from: 'config' (hw_grids / xblock_accum) or
@@ -573,6 +581,11 @@ class MXConv2dHW(MXConv2d):
                     f"or set hw_grids e_base_a.")
             exp_bits = int(cfg['in_exp_bits'])
             span = (1 << exp_bits) - 1
+            w_bits = int(weight_exp_bits(cfg))
+            # w_exp_bits set: weights round once and their span is checked in
+            # eval whatever `overflow` says (weights are offline: a clamp
+            # would saturate them silently).
+            w_single = cfg.get('w_exp_bits') is not None
             # 'min' (HW) anchors at the min non-zero block in eval; train and
             # 'max' keep the graceful max-anchored register.
             hw_anchor = cfg.get('in_exp_anchor', 'max') == 'min' and hw_eval
@@ -583,7 +596,8 @@ class MXConv2dHW(MXConv2d):
                     self._last_e_base_w = block_exp_range(qw, bs, w_blk)[0]
                 else:
                     e_w = floor_log2(float(qw.detach().abs().max()))
-                    self._last_e_base_w = (None if e_w is None else e_w - span)
+                    self._last_e_base_w = (None if e_w is None
+                                           else e_w - ((1 << w_bits) - 1))
             base_w = self.e_base_w if self.e_base_w is not None else self._last_e_base_w
             if hw_anchor:
                 base_a = self.e_base_a
@@ -593,13 +607,14 @@ class MXConv2dHW(MXConv2d):
             else:
                 base_a = self.e_base_a
             rnd = 'truncate' if mr else 'nearest'
-            if hw_anchor and raise_over:
-                if not int_in:
-                    check_block_exp(qi, bs, a_blk, base_a, exp_bits,
-                                    f"MXConv2dHW {name} input")
-                if base_w is not None:
-                    check_block_exp(qw, bs, w_blk, base_w, exp_bits,
-                                    f"MXConv2dHW {name} weight")
+            if hw_anchor and raise_over and not int_in:
+                check_block_exp(qi, bs, a_blk, base_a, exp_bits,
+                                f"MXConv2dHW {name} input")
+            if base_w is not None and hw_eval and (w_single or (hw_anchor and raise_over)):
+                # max anchor: only the top can violate (low blocks re-round)
+                check_block_exp(qw, bs, w_blk, base_w, w_bits, f"MXConv2dHW {name} weight",
+                                check_low=hw_anchor,
+                                **({"hint": WEIGHT_ANCHOR_HINT} if w_single else {}))
             if int_in:
                 na = 0                               # HW int input: no block exponent
             else:
@@ -607,8 +622,13 @@ class MXConv2dHW(MXConv2d):
                                          sync=not fast)
                 qi = qi + (ca - qi).detach()         # STE: grads unchanged
             if base_w is not None:
-                cw, nw = clamp_block_exp(qw.detach(), base_w, exp_bits, w_fmt, rnd,
-                                         sync=not fast)
+                src = qw.detach()
+                if w_single:
+                    src = reround_low_blocks(src, bf_w, base_w, bs, w_blk, w_fmt, rnd)
+                cw, nw = clamp_block_exp(src, base_w, w_bits, w_fmt, rnd, sync=not fast)
+                if w_single:                     # changed against the MX weight
+                    nw = (cw != qw.detach()).sum()
+                    nw = nw if fast else int(nw.item())
                 qw = qw + (cw - qw).detach()
             else:
                 nw = 0
@@ -618,6 +638,9 @@ class MXConv2dHW(MXConv2d):
             self._in_exp_cut_life = [cut_a + na, cut_w + nw]
             if self._tap_acc:
                 self._last_qi, self._last_qw = qi.detach(), qw.detach()
+
+        if hw_eval and cfg.get('w_exp_bits') is not None:
+            self._count_zeroed(weight, qw, name, verbose)
 
         e_min = self.e_layer_min if self.e_layer_min is not None else cfg.get('e_layer_min')
         if e_min is None:
@@ -728,6 +751,18 @@ class MXConv2dHW(MXConv2d):
         if apply_pla:
             out._pla_folded = True      # the folded activation passes it on
         return out
+
+    def _count_zeroed(self, weight, qw, name, verbose):
+        """Filters the weight register zeroed (non-zero, all codes 0), kept in
+        `w_zeroed` and logged once per layer at verbose >= 1: a narrow
+        register (SE=1) zeroes a filter far below the layer's weight max."""
+        self.w_zeroed = zeroed_filters(weight, qw)
+        if self.w_zeroed and verbose >= 1 and not self._w_zeroed_logged:
+            print(f"[MXConv2dHW {name}] {self.w_zeroed}/{qw.shape[0]} filters "
+                  f"quantize to all zero (far below the layer's weight max under "
+                  f"w_exp_bits {_get_xblock_cfg(self)['w_exp_bits']}); they output "
+                  f"their bias only")
+            self._w_zeroed_logged = True
 
     def _count_sat(self, sat_count, total, name, cfg):
         """Accumulator saturation counters and their sampled log. `sat_count`

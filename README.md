@@ -406,6 +406,9 @@ to the HW value: mantissa all ones at the top 4b code, `+-127 * 2^15` on the
 output grid, at any `e_qa_out`. The default clamp `+-(2^22 - 1)` reads the
 same after the next MX requant only for `e_qa_out` in -29..-14 (fp32 log2 in
 microxcaling). The accumulator keeps raising (HW wraps it).
+`w_exp_bits: 1` (SE=1 weights, needs `in_exp_anchor: "max"`) narrows the
+weight register only; the weights then round once (`configs/README.md`,
+"SE=1 weights").
 `mant_round: "truncate"` is what HW silicon does today (Q1); it costs ~10 dB
 on a 4-layer DOF-shaped net and is under discussion with HW, so the default
 stays `"nearest"`.

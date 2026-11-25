@@ -1328,6 +1328,16 @@ class MXQuantizer:
 
         convT_hw = (is_convT and want_hw and xblock_cfg.get('convT') == 'hw'
                     and module.groups == 1)
+
+        def _refuse_w_exp_bits(why):
+            # w_exp_bits lives on the HW conv path only: a layer of such a
+            # group that falls off it would run other weights than the config
+            # says (plain MX, scale_bits exponents), silently.
+            if want_hw and xblock_cfg.get('w_exp_bits') is not None:
+                raise ValueError(
+                    f"MXQuantizer: '{name}' is not on the HW conv path ({why}), but its "
+                    f"xblock_accum sets w_exp_bits, which only the HW path runs. Put "
+                    f"the layer in a group without it.")
         if convT_hw:
             # Zero-insert conv on the MXConv2dHW path (xblock_accum.convT='hw').
             new = MXConvTranspose2dHW(
@@ -1345,6 +1355,8 @@ class MXQuantizer:
         elif is_convT:
             # ConvTranspose2d: plain MX (HW path only via xblock_accum.convT='hw',
             # groups == 1).
+            _refuse_w_exp_bits(f"convT, groups={module.groups}, "
+                               f"convT={xblock_cfg.get('convT', 'plain')!r}")
             if want_blocked and verbose >= 1:
                 print(f"[MXQuantizer] xblock_accum ignored for convT "
                       f"'{name}'; plain MX (set xblock_accum.convT='hw' for "
@@ -1377,6 +1389,7 @@ class MXQuantizer:
                 reason = f"in_channels={module.in_channels} not divisible by block_size={bs}"
             use_blocked = want_blocked and reason is None
             if want_blocked and not use_blocked:
+                _refuse_w_exp_bits(reason)
                 if verbose >= 2:
                     print(f"[MXQuantizer] xblock_accum blocked path skipped for "
                           f"conv '{name}' ({reason}); using original MXConv2d.")
@@ -1416,6 +1429,7 @@ class MXQuantizer:
                 mx_specs=mx_specs
             )
         else:
+            _refuse_w_exp_bits("linear")
             reason = None
             if want_blocked and bs > 0 and module.in_features % bs != 0:
                 reason = f"in_features={module.in_features} not divisible by block_size={bs}"

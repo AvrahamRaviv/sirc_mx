@@ -487,17 +487,64 @@ def block_exp_range(x, bs, blockify):
     return int(ex[0]) - 1, int(ex[1]) - 1
 
 
-def check_block_exp(x, bs, blockify, e_base, exp_bits, what):
+def check_block_exp(x, bs, blockify, e_base, exp_bits, what, check_low=True,
+                    hint="xblock_accum.overflow 'raise'"):
     """The HW shared-exponent register (min-anchored, wrap-only): raise when a
     non-zero block exponent of `x` is outside [e_base, e_base + 2^exp_bits - 1].
-    HW would wrap it; that is a PTQ contract violation, so it is not emulated."""
+    HW would wrap it; that is a PTQ contract violation, so it is not emulated.
+    `check_low=False` checks the top only (a max-anchored register, whose low
+    blocks re-round at code 0 by design); `hint` ends the message."""
     lo_e, hi_e = block_exp_range(x, bs, blockify)
     top = int(e_base) + (1 << int(exp_bits)) - 1
-    if lo_e is not None and (lo_e < int(e_base) or hi_e > top):
+    if lo_e is not None and ((check_low and lo_e < int(e_base)) or hi_e > top):
         raise RuntimeError(
             f"{what}: block exponents {lo_e}..{hi_e} are outside the "
             f"{int(exp_bits)}b exponent register [{int(e_base)}, {top}]. HW "
-            f"wraps them (PTQ contract violation, xblock_accum.overflow 'raise').")
+            f"wraps them (PTQ contract violation, {hint}).")
+
+
+def block_exp_per_element(q, bs, blockify):
+    """floor(log2(block |max|)) of the block each element of `q` is in, in
+    the layout of `q` (float; -inf for an all-zero block). Blocks as
+    `block_absmax`: 'channel' (dim 1), 'xblock' (last dim) or 'flatten'."""
+    amax = block_absmax(q, bs, blockify)
+    e = torch.floor(torch.log2(amax))
+    _, ex = torch.frexp(amax)                 # exact: no fp32 log2 slip at 2^k
+    e = torch.where(amax > 0, (ex - 1).to(e.dtype), e)
+    per = e.repeat_interleave(bs, dim=-1)
+    if blockify == "flatten":
+        n = q[0].numel()
+        return per[..., :n].reshape(q.shape)
+    if blockify == "channel":
+        moved = q.movedim(1, -1)
+        return per[..., :moved.shape[-1]].reshape(moved.shape).movedim(-1, 1)
+    return per[..., :q.shape[-1]].reshape(q.shape)
+
+
+def reround_low_blocks(q, x, e_base, bs, blockify, fmt="int8", round="nearest"):
+    """Single rounding for a max-anchored register: the elements of every
+    block of `q` (an MX tensor of `x`) whose exponent is below `e_base` are
+    rounded again, from the float `x` itself, at the e_base step 2^(e_base -
+    mant_bias). `clamp_block_exp` instead re-rounds the already rounded `q`,
+    which is two roundings for 'nearest' (a value first rounded onto the
+    midpoint of the coarser grid then rounds away). Other blocks keep `q`.
+    'truncate' gives the same values as `clamp_block_exp` (nested truncation
+    is one truncation)."""
+    _, mant_bias, _, _ = _int_format_params(fmt)
+    step = 2.0 ** (int(e_base) - mant_bias)
+    low = block_exp_per_element(q, bs, blockify) < int(e_base)
+    y = _round_to_int(x.detach() / step, "trunc" if round == "truncate" else "half_away") * step
+    return torch.where(low, y.to(q.dtype), q)
+
+
+def zeroed_filters(w, qw):
+    """Output channels whose weights are non-zero but quantize to all zero
+    (e.g. a filter far below the layer max under one register base): the
+    channel then outputs its bias only. Counted so it is never silent."""
+    O = w.shape[0]
+    nz = w.detach().reshape(O, -1).abs().amax(1) > 0
+    dead = qw.detach().reshape(O, -1).abs().amax(1) == 0
+    return int((nz & dead).sum().item())
 
 
 def static_shift_of(e_qa_out, fmt='int8'):
@@ -1260,6 +1307,16 @@ def in_exp_on(cfg):
     return cfg.get("in_exp_mode", "off") != "off" and cfg.get("in_exp_bits") is not None
 
 
+def weight_exp_bits(cfg):
+    """Width of the weight register: xblock_accum.w_exp_bits, else in_exp_bits."""
+    w = cfg.get("w_exp_bits")
+    return cfg.get("in_exp_bits") if w is None else w
+
+
+WEIGHT_ANCHOR_HINT = ("weights are offline: anchor the register at the max "
+                      "block, xblock_accum.in_exp_anchor 'max', or widen w_exp_bits")
+
+
 def _e_layer_min_floor(st, cfg, fmt, e_base_a, e_base_w):
     """Lowest accumulator grid the layer may use, or None for no floor.
 
@@ -1407,10 +1464,12 @@ def calibrate_hw_grids(model, data_iter, num_batches=8, forward_fn=None,
                   else int(margin_bits))
         fmt = m.mx_specs['a_elem_format']
         _, mant_bias, _, _ = _int_format_params(fmt)
-        span = None
+        span = span_w = None
         min_anchor = cfg.get("in_exp_anchor", "max") == "min"
+        w_single = cfg.get("w_exp_bits") is not None
         if in_exp_on(cfg):
             span = (1 << int(cfg["in_exp_bits"])) - 1
+            span_w = (1 << int(weight_exp_bits(cfg))) - 1
             if force or m.e_base_a is None:
                 # HW anchors the register at the min non-zero block ('min').
                 base_a = (st.min_nz_ea if min_anchor
@@ -1419,7 +1478,7 @@ def calibrate_hw_grids(model, data_iter, num_batches=8, forward_fn=None,
         e_base_w = m.e_base_w
         if span is not None and e_base_w is None:
             # live in forward
-            e_base_w = st.min_nz_ew if min_anchor else floor_log2(st.w_absmax) - span
+            e_base_w = st.min_nz_ew if min_anchor else floor_log2(st.w_absmax) - span_w
         if force or m.e_layer_min is None:
             floor = _e_layer_min_floor(st, cfg, fmt, m.e_base_a if span is not None
                                        else None, e_base_w)
@@ -1431,19 +1490,23 @@ def calibrate_hw_grids(model, data_iter, num_batches=8, forward_fn=None,
                       "calib")
         if cfg.get("static_shift_bits") is not None:
             check_static_shift(m.e_qa_out, cfg["static_shift_bits"], fmt, name)
-        if (span is not None and min_anchor and cfg.get("overflow") == "raise"
+        raise_contract = cfg.get("overflow") == "raise"
+        if (span is not None and min_anchor and (raise_contract or w_single)
                 and st.in_absmax):
             # The HW observer's check: from the min-anchored base the largest
-            # block must still fit the register, else HW wraps it.
+            # block must still fit the register, else HW wraps it. Weights
+            # with w_exp_bits set are checked in both overflow modes.
             a_top = floor_log2(st.in_absmax)
             w_top = floor_log2(st.w_absmax) if st.w_absmax else None
-            if cfg.get("in_mode", "mx") != "int" and a_top - m.e_base_a > span:
+            if (raise_contract and cfg.get("in_mode", "mx") != "int"
+                    and a_top - m.e_base_a > span):
                 contract.append(f"{name}: input block exps {m.e_base_a}..{a_top} "
                                 f"> {span + 1} codes")
             if (w_top is not None and e_base_w is not None
-                    and w_top - e_base_w > span):
+                    and w_top - e_base_w > span_w):
                 contract.append(f"{name}: weight block exps {e_base_w}..{w_top} "
-                                f"> {span + 1} codes")
+                                f"> {span_w + 1} codes" + (f" ({WEIGHT_ANCHOR_HINT})"
+                                                          if w_single else ""))
         # Window-fill check: E_q from the max equals min block exp - bias
         # only when the input fills its window. A
         # positive gap means the input spans more than win_bits bits.

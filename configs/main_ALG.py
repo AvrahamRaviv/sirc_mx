@@ -304,10 +304,10 @@ def _capture_mx(module):
 def convt(case, cfg, taps):
     """MXConvTranspose2d. Taps: x w | a_int a_exp | w_int w_exp | out.
 
-    The lib has no HW path for convT: plain MX operands, fp32 accumulation, and
-    blocks along Cin (input axis 1, weight axis 0) - not the NPE layout. HW
-    quantizes the compact input, then zero-inserts and runs a conv (QA Q7);
-    compare `out` as float.
+    Without xblock_accum.convT "hw" (below) the lib's convT is plain MX
+    operands, fp32 accumulation, and blocks along Cin (input axis 1, weight
+    axis 0) - not the NPE layout. HW quantizes the compact input, then
+    zero-inserts and runs a conv (QA Q7); compare `out` as float.
 
     The operands are the layer's own: captured from its quantize_mx_op calls
     (input first, then weight).

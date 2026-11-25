@@ -38,6 +38,7 @@ sys.path.insert(0, "/home/avrahamra/PycharmProjects")
 from cases import Warp                    # noqa: E402  the float warp spec
 from mx_layers_act import MXActQuant      # noqa: E402
 from mx_layers_blocked import MXConv2dHW  # noqa: E402
+from fixed_point.mx_fixed_point import _get_xblock_cfg  # noqa: E402
 from mx_layers_convT import MXConvTranspose2dHW  # noqa: E402
 from mx_quantizer import MXQuantizer      # noqa: E402
 from mx_quantizer import MXConvTranspose2d  # noqa: E402  plain MX convT
@@ -89,7 +90,25 @@ EXPECTED = {
     "se4_convT":         ("se4",  True,  False, True,  False),
     "se4_warp_convT":    ("se4",  True,  True,  True,  False),
     "se4_warp_convT_hw": ("se4_warp_convT", True, True, True, True),
+    "se4_warp_convT_hw_se1w": ("se4_warp_convT_hw", True, True, True, True),
 }
+# SE=1 weights (owner 2026-11-25, README.md): the parent plus w_exp_bits 1 and
+# in_exp_anchor 'max' in the global block and the input_layer group.
+SE1W = {"se4_warp_convT_hw_se1w"}
+SE1W_BLOCKS = (("mx_specs",), ("groups", "input_layer"))
+
+
+def _without_se1w(cfg):
+    """`cfg` with the SE=1 weight change taken out (anchor back to 'min')."""
+    c = copy.deepcopy(cfg)
+    for path in SE1W_BLOCKS:
+        d = c
+        for k in path:
+            d = d[k]
+        xb = d["xblock_accum"]
+        assert (xb.pop("w_exp_bits"), xb["in_exp_anchor"]) == (1, "max")
+        xb["in_exp_anchor"] = "min"
+    return c
 
 
 def _load(name):
@@ -292,6 +311,10 @@ def test_config_is_its_parent_plus_the_named_change(name):
     parent, convT, warp, se4, hw = EXPECTED[name]
     cfg, par = _load(name), _load(parent)
     p_convT, p_warp, p_se4, p_hw = EXPECTED[parent][1:]
+    if name in SE1W:
+        assert "w_exp_bits" not in json.dumps(par)
+        assert "w_exp_bits" not in json.dumps(cfg["groups"]["convT_plain"])
+        cfg = _without_se1w(cfg)
     if hw and not p_hw:
         _check_hw_keys_from_their_sources(cfg)
         cfg = _without_hw(cfg)
@@ -335,6 +358,10 @@ def test_quant_writes_grids_for_every_hw_layer_then_infers_from_them(name, tmp_p
     assert _names(model, MXConvTranspose2dHW) == (sorted(CONVT_HW) if convT else [])
     assert _names(model, MXConvTranspose2d) == (sorted(CONVT_PLAIN) if convT else [])
     assert _names(model, MXActQuant) == ([WARP] if warp else [])
+    for n, m in model.named_modules():
+        if isinstance(m, MXConv2dHW):          # convT 'hw' included
+            want = 1 if name in SE1W else None
+            assert _get_xblock_cfg(m).get("w_exp_bits") == want, n
 
     path = os.path.join(tmp, "mx_config_grids.json")
     assert os.path.exists(path), "quant() wrote no mx_config_grids.json"
@@ -359,6 +386,12 @@ def test_quant_writes_grids_for_every_hw_layer_then_infers_from_them(name, tmp_p
         assert ("in_scale" in g) == (hw and n == FIRST), f"{name}: {n} in_scale"
     if hw:
         assert grids[FIRST]["in_scale"] > 0
+    if name in SE1W:
+        # 2 weight codes above e_base_w, top at code 1 (max anchor)
+        for n, m in model.named_modules():
+            if isinstance(m, MXConv2dHW):
+                w = (m._hw_weight() * m._in_weight_scale()).detach()
+                assert grids[n]["e_base_w"] == int(torch.frexp(w.abs().max())[1]) - 2, n
 
     entry = [l for l in out["layers"] if isinstance(l, dict) and l["name"] == WARP]
     if warp:

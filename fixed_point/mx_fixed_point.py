@@ -185,6 +185,12 @@ XBLOCK_ACCUM_DEFAULTS = {
     "in_exp_bits": None,          # None = unlimited (microxcaling scale_bits only)
     "in_exp_mode": "off",         # 'off', 'infer' (eval only) or 'always' (train too;
                                   # backward stays STE)
+    "w_exp_bits": None,           # weight register width, <= in_exp_bits; None =
+                                  # in_exp_bits. Set: weights round once at their
+                                  # register step (blocks below e_base_w), and a
+                                  # weight span violation raises in eval in both
+                                  # overflow modes. SE=1 weights: 1 (needs
+                                  # in_exp_anchor 'max')
     # ConvTranspose2d under hw_fixed_point: 'plain' keeps plain MXConvTranspose2d,
     # 'hw' builds MXConvTranspose2dHW (zero-insert conv on the MXConv2dHW path).
     # Grouped convT stays plain either way.
@@ -374,6 +380,20 @@ def normalize_xblock_accum(value):
         if cfg["in_exp_mode"] != "off" and cfg["in_exp_bits"] is None:
             raise ValueError(
                 "xblock_accum.in_exp_mode is on but in_exp_bits is None")
+        web = cfg["w_exp_bits"]
+        if web is not None:
+            if isinstance(web, bool) or not isinstance(web, int) or not 1 <= web <= 8:
+                raise ValueError(f"xblock_accum.w_exp_bits must be None or int in "
+                                 f"[1, 8], got {web!r}")
+            if cfg["in_exp_bits"] is None or cfg["in_exp_mode"] == "off":
+                raise ValueError("xblock_accum.w_exp_bits needs the register on "
+                                 "(in_exp_bits set, in_exp_mode 'infer' or 'always')")
+            if web > cfg["in_exp_bits"]:
+                # HW packs the weight codes into the activation register's
+                # container (in_exp_bits wide).
+                raise ValueError(f"xblock_accum.w_exp_bits {web} > in_exp_bits "
+                                 f"{cfg['in_exp_bits']}: the weight codes sit in the "
+                                 f"in_exp_bits container")
         if not isinstance(cfg["out_margin_bits"], int) or cfg["out_margin_bits"] < 0:
             raise ValueError(
                 f"xblock_accum.out_margin_bits must be a non-negative int, "

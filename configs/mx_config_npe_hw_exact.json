@@ -570,6 +570,15 @@
      -163962
     ]
    ]
+  },
+  "conv_oc_gain": {
+   "e_layer_min": -21,
+   "e_qa_out": -18,
+   "win_bits": 22,
+   "shift_out": 3,
+   "static_shift": 6,
+   "e_base_a": -1,
+   "e_base_w": -8
   }
  },
  "_comment": "mx_config_dof_run_hw_exact.json + xblock_accum ['backend=python', 'mant_round=truncate']; hw_grids from gen_hw_grids.py (lib calibrate_hw_grids, seeds 1-8, not the test seed 0)"
