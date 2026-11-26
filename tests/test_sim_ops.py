@@ -1573,6 +1573,20 @@ def test_se1_conv3x3_p0_bias_bit_exact():
     assert torch.equal(a["out"], h["out"])
 
 
+def test_se1_max_anchor_gap_is_the_wrap():
+    """Why the xfail above fails (not SE=1: in_exp_anchor 'max' itself): a
+    test-input activation block one code above the calibrated top, which the
+    lib clamps (ALG code 1 + 15 above e_base_a) and their quantizer wraps to
+    code 0. Every other activation block code matches."""
+    c = C.build("conv3x3_p0_bias")
+    a, h = ALG.run(c, SE1), HW.run(c, SE1)
+    hw_exp = h["hw_a_exp"].reshape(a["a_exp"].shape)
+    top = SE1["hw_grids"]["conv3x3_p0_bias"]["e_base_a"] + 15 + 127
+    wrapped = (hw_exp == 0) & (a["a_exp"] == top)
+    assert bool(wrapped.any())
+    assert bool((hw_exp == a["a_exp"] - (top - 15))[~wrapped].all())
+
+
 def test_gen_hw_grids_set_groups(tmp_path):
     """--set-groups puts the --set overrides in that group's xblock_accum too
     (the global block keeps them), and names a group the base lacks."""

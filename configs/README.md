@@ -357,6 +357,18 @@ one code above the calibrated top, which the lib clamps and their quantizer
 wraps; and `e_layer_min` above HW's accumulator grid `-(x_cal + w_cal)`, so
 the bias and the PLA bins sit on another grid than theirs.
 
+The max-anchor gap (co-manager 2026-11-26): the SE=1 configs are lib-exact
+(the lib does what this section says); the lib (ALG) and the HW emulator
+differ under `in_exp_anchor: "max"` for the two reasons above, with SE=1 or
+e4 weights alike. The gap was there before SE=1 and is not made worse; it
+does not touch a GPU accuracy run of the lib. Pinned by
+`tests/test_sim_ops.py`: `test_se1_max_anchor_gap_is_the_wrap` (the wrapped
+block, every other code equal) and `test_se1_conv3x3_p0_bias_bit_exact`
+(strict xfail: red the day the gap closes). Its fixes are their own items:
+L70 (raise on an activation block above the top under `"max"` with
+`overflow: "raise"`), L71 (opt-in: pin `e_layer_min` to HW's accumulator
+grid under `"max"`).
+
 Decision (owner 2026-11-25): SE=1 weights are tested first, on today's
 behaviour. The per-OC free scale (an int8 multiplier per output channel in
 the PCU, one shift per tensor) is deferred, not rejected: measured on a
