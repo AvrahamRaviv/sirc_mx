@@ -92,6 +92,7 @@ EXPECTED = {
     "se4_warp_convT_hw": ("se4_warp_convT", True, True, True, True),
     "se4_warp_convT_hw_se1w": ("se4_warp_convT_hw", True, True, True, True),
     "se4_warp_convT_hw_wpc": ("se4_warp_convT_hw", True, True, True, True),
+    "se4_warp_convT_hw_wpc_dw": ("se4_warp_convT_hw_wpc", True, True, True, True),
 }
 # SE=1 weights (owner 2026-11-25, README.md): the parent plus w_exp_bits 1 and
 # in_exp_anchor 'max' in the global block and the input_layer group.
@@ -102,9 +103,26 @@ SE1W_BLOCKS = (("mx_specs",), ("groups", "input_layer"))
 # Per-channel int8 weights (owner 2026-11-30, README.md): the parent plus
 # w_quant 'int_pc' (free scale, max calib) and in_exp_anchor 'max' in the
 # global block and the input_layer group.
-WPC = {"se4_warp_convT_hw_wpc"}
+WPC = {"se4_warp_convT_hw_wpc", "se4_warp_convT_hw_wpc_dw"}
 WPC_KEYS = {"w_quant": "int_pc", "w_pc_scale": "free", "w_pc_calib": "max"}
 W_PC_GRID = ["w_pc_frac", "w_pc_mult", "w_pc_exp"]
+
+# Owner 2026-11-30 (README.md): the parent plus acc_headroom_bits 8 in the
+# input_layer group and the grouped convT on the HW path (no convT_plain).
+DW = {"se4_warp_convT_hw_wpc_dw"}
+
+
+def _without_dw(cfg, par):
+    """`cfg` with the dw change taken out: headroom back, convT_plain back."""
+    c = copy.deepcopy(cfg)
+    xb = c["groups"]["input_layer"]["xblock_accum"]
+    assert xb["acc_headroom_bits"] == 8
+    xb["acc_headroom_bits"] = par["groups"]["input_layer"]["xblock_accum"]["acc_headroom_bits"]
+    assert "convT_plain" not in c["groups"]
+    c["groups"]["convT_plain"] = par["groups"]["convT_plain"]
+    c["layers"] = [{"name": l, "group": "convT_plain"} if l in CONVT_PLAIN else l
+                   for l in c["layers"]]
+    return c
 
 
 def _without_wpc(cfg):
@@ -334,6 +352,9 @@ def test_config_is_its_parent_plus_the_named_change(name):
     parent, convT, warp, se4, hw = EXPECTED[name]
     cfg, par = _load(name), _load(parent)
     p_convT, p_warp, p_se4, p_hw = EXPECTED[parent][1:]
+    if name in DW:
+        assert _without_dw(cfg, par) == par
+        return
     if name in SE1W:
         assert "w_exp_bits" not in json.dumps(par)
         assert "w_exp_bits" not in json.dumps(cfg["groups"]["convT_plain"])
@@ -381,9 +402,12 @@ def test_quant_writes_grids_for_every_hw_layer_then_infers_from_them(name, tmp_p
     # The stand-in took the paths the experiment asks for.
     hw_convs = _names(model, MXConv2dHW)
     assert hw_convs, "no HW conv in the quantized stand-in"
+    dw = name in DW                  # grouped convT on the HW path too
     assert hw_convs == sorted(CONVS)
-    assert _names(model, MXConvTranspose2dHW) == (sorted(CONVT_HW) if convT else [])
-    assert _names(model, MXConvTranspose2d) == (sorted(CONVT_PLAIN) if convT else [])
+    assert _names(model, MXConvTranspose2dHW) == (
+        sorted(CONVT_HW + (CONVT_PLAIN if dw else [])) if convT else [])
+    assert _names(model, MXConvTranspose2d) == (
+        sorted(CONVT_PLAIN) if convT and not dw else [])
     assert _names(model, MXActQuant) == ([WARP] if warp else [])
     for n, m in model.named_modules():
         if isinstance(m, MXConv2dHW):          # convT 'hw' included
@@ -397,11 +421,12 @@ def test_quant_writes_grids_for_every_hw_layer_then_infers_from_them(name, tmp_p
     grids = out["hw_grids"]
     assert grids, "mx_config_grids.json has an empty hw_grids"
 
-    kinds = {"conv": CONVS, "convT (HW)": CONVT_HW if convT else []}
+    convT_hw = (CONVT_HW + (CONVT_PLAIN if dw else [])) if convT else []
+    kinds = {"conv": CONVS, "convT (HW)": convT_hw}
     for kind, layers in kinds.items():
         missing = [n for n in layers if n not in grids]
         assert not missing, f"{name}: {kind} layers with no grid: {missing}"
-    assert sorted(grids) == sorted(CONVS + (CONVT_HW if convT else []))
+    assert sorted(grids) == sorted(CONVS + convT_hw)
     for n, g in grids.items():
         assert isinstance(g["e_layer_min"], int) and isinstance(g["e_qa_out"], int), n
         if name in WPC:                 # int_pc weights: no weight register

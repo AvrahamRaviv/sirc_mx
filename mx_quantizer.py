@@ -1326,8 +1326,7 @@ class MXQuantizer:
         want_hw = want_blocked and mode == 'hw_fixed_point'
         bs = mx_specs.get('block_size', 0) if hasattr(mx_specs, 'get') else mx_specs['block_size']
 
-        convT_hw = (is_convT and want_hw and xblock_cfg.get('convT') == 'hw'
-                    and module.groups == 1)
+        convT_hw = (is_convT and want_hw and xblock_cfg.get('convT') == 'hw')
 
         def _refuse_w_exp_bits(why):
             # w_exp_bits lives on the HW conv path only: a layer of such a
@@ -1347,6 +1346,7 @@ class MXQuantizer:
                 stride=module.stride,
                 padding=module.padding,
                 output_padding=module.output_padding,
+                groups=module.groups,
                 dilation=module.dilation,
                 bias=module.bias is not None,
                 mx_specs=mx_specs,

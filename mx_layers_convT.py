@@ -16,10 +16,15 @@ MXConv2dHW act path, whatever the act blockify; the kernel inserts the zeros
 after extracting the ints and exponents (`dilate_input`). Window, hw_grids,
 calibration, stats and taps are the MXConv2dHW ones, keyed by the layer name.
 
-Depthwise / grouped convT (groups > 1) is not supported here: the quantizer
-keeps those on plain MXConvTranspose2d.
+Grouped / depthwise convT (groups > 1) runs as a dense conv with a
+block-diagonal weight (zeros off the group blocks): zero products add
+nothing, and each flattened filter holds only its own group's weights, so
+its blocks are that filter's. An approximation until HW answers how the NPE
+runs grouped convT (blocking of a 16-weight filter, order): exact only if HW
+runs it as that dense conv. Cost: `groups` x the dense MACs.
 """
 
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.modules.utils import _pair
@@ -33,10 +38,9 @@ class MXConvTranspose2dHW(MXConv2dHW):
     def __init__(self, in_channels, out_channels, kernel_size, stride=1,
                  padding=0, output_padding=0, groups=1, bias=True, dilation=1,
                  mx_specs=None, name=None):
-        if groups != 1:
-            raise NotImplementedError(
-                f"MXConvTranspose2dHW: groups={groups} is not supported; "
-                f"grouped convT stays on plain MX.")
+        if in_channels % groups or out_channels % groups:
+            raise ValueError(f"MXConvTranspose2dHW: groups={groups} must divide "
+                             f"in/out channels ({in_channels}, {out_channels})")
         super().__init__(in_channels, out_channels, kernel_size, stride=stride,
                          padding=padding, dilation=dilation, bias=bias,
                          mx_specs=mx_specs, name=name)
@@ -47,12 +51,22 @@ class MXConvTranspose2dHW(MXConv2dHW):
                     f"MXConvTranspose2dHW: padding {self.padding} larger than "
                     f"dilation*(kernel-1) needs an output crop; not supported.")
         # convT layout, initialized as nn.ConvTranspose2d does.
-        self.weight = nn.Parameter(
-            self.weight.new_empty(in_channels, out_channels, *self.kernel_size))
+        self.conv_groups = int(groups)
+        self.weight = nn.Parameter(self.weight.new_empty(
+            in_channels, out_channels // groups, *self.kernel_size))
         self.reset_parameters()
 
     def _hw_weight(self):
-        return self.weight.transpose(0, 1).flip(-1, -2)
+        w = self.weight.flip(-1, -2)                     # [Cin, Cout/G, k, k]
+        G = self.conv_groups
+        if G == 1:
+            return w.transpose(0, 1)
+        ig, og = w.shape[0] // G, w.shape[1]
+        wg = w.reshape(G, ig, og, *w.shape[2:]).transpose(1, 2)   # [G, og, ig, k, k]
+        dense = w.new_zeros(G, og, G, ig, *w.shape[2:])
+        idx = torch.arange(G, device=w.device)
+        dense[idx, :, idx] = wg                          # block diagonal
+        return dense.reshape(G * og, G * ig, *w.shape[2:])
 
     def _hw_geom(self):
         return dict(
@@ -68,5 +82,5 @@ class MXConvTranspose2dHW(MXConv2dHW):
         if self.mx_none:
             return F.conv_transpose2d(x, self.weight, self.bias, self.stride,
                                       self.padding, self.output_padding,
-                                      self.groups, self.dilation)
+                                      self.conv_groups, self.dilation)
         return super().forward(x)

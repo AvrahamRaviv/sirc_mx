@@ -408,7 +408,6 @@ def test_with_static_shift_bits():
 
 @pytest.mark.parametrize("net,why", [
     (nn.Sequential(nn.Conv2d(CIN, CIN, 3, groups=CIN)), "groups=16"),
-    (nn.Sequential(nn.ConvTranspose2d(CIN, O, 2, stride=2, groups=2)), "convT, groups=2"),
     (nn.Sequential(nn.Linear(32, 8)), "linear"),
 ])
 def test_layers_off_the_hw_path_refused(net, why):

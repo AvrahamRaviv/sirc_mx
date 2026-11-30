@@ -133,9 +133,11 @@ def test_dilate_input_noop_and_shape():
     assert torch.equal(d[..., :5:2, :7:2], t) and d.abs().sum() == t.abs().sum()
 
 
-def test_groups_and_crop_rejected():
-    with pytest.raises(NotImplementedError, match="groups"):
-        MXConvTranspose2dHW(2, 2, 4, stride=2, padding=1, groups=2, mx_specs=_specs())
+def test_bad_groups_and_crop_rejected():
+    # grouped convT runs block-diagonal (test_hw_convT_grouped.py); groups
+    # must divide the channels
+    with pytest.raises(ValueError, match="groups"):
+        MXConvTranspose2dHW(3, 2, 4, stride=2, padding=1, groups=2, mx_specs=_specs())
     with pytest.raises(NotImplementedError, match="crop"):
         MXConvTranspose2dHW(8, 2, 2, stride=2, padding=2, mx_specs=_specs())
 
@@ -271,7 +273,8 @@ def test_wiring_state_dict_and_stats():
     model = MXQuantizer(save_dir=tmp).quant(net)
     assert type(model.up) is MXConvTranspose2dHW
     assert model.up._mx_layer_name == "up"
-    assert type(model.dw) is MXConvTranspose2d           # grouped: plain MX
+    assert type(model.dw) is MXConvTranspose2dHW         # grouped: block-diagonal
+    assert model.dw.conv_groups == 2
     assert {k: v.shape for k, v in model.state_dict().items()} == sd
     x = torch.randn(2, 32, 6, 40)
     assert torch.allclose(_fp32_functional(model.up, x),
@@ -290,7 +293,7 @@ def test_hw_grids_round_trip_bit_identical():
 
     path = q.save_hw_grids(model)
     grids = load_hw_grids(path)
-    assert set(grids) == {"c1", "up"}
+    assert set(grids) == {"c1", "up", "dw"}
     assert grids["up"]["e_layer_min"] == model.up.e_layer_min
     assert grids["up"]["e_qa_out"] == model.up.e_qa_out
 
