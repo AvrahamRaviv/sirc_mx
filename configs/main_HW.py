@@ -292,6 +292,11 @@ def _hw_setup(case, cfg, x, w_conv):
     e_base_w ARE E_min. Else their observers on this input, weights blocked
     per flattened kernel, as their quantizer (per_row_flatten).
     """
+    xa = cfg["mx_specs"].get("xblock_accum")
+    if isinstance(xa, dict) and xa.get("w_quant", "mx") != "mx":
+        raise NotImplementedError(
+            f"HW sim: xblock_accum w_quant {xa['w_quant']!r} (per-channel int "
+            f"weights) is not wired to their emulator; run the lib (main_ALG)")
     mx_type, bs = hw_format(cfg)
     acc_bits = hw_acc_bits(cfg)
     grid = SC.hw_grid(cfg, case) or {}

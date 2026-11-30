@@ -91,11 +91,34 @@ EXPECTED = {
     "se4_warp_convT":    ("se4",  True,  True,  True,  False),
     "se4_warp_convT_hw": ("se4_warp_convT", True, True, True, True),
     "se4_warp_convT_hw_se1w": ("se4_warp_convT_hw", True, True, True, True),
+    "se4_warp_convT_hw_wpc": ("se4_warp_convT_hw", True, True, True, True),
 }
 # SE=1 weights (owner 2026-11-25, README.md): the parent plus w_exp_bits 1 and
 # in_exp_anchor 'max' in the global block and the input_layer group.
 SE1W = {"se4_warp_convT_hw_se1w"}
 SE1W_BLOCKS = (("mx_specs",), ("groups", "input_layer"))
+
+
+# Per-channel int8 weights (owner 2026-11-30, README.md): the parent plus
+# w_quant 'int_pc' (free scale, max calib) and in_exp_anchor 'max' in the
+# global block and the input_layer group.
+WPC = {"se4_warp_convT_hw_wpc"}
+WPC_KEYS = {"w_quant": "int_pc", "w_pc_scale": "free", "w_pc_calib": "max"}
+W_PC_GRID = ["w_pc_frac", "w_pc_mult", "w_pc_exp"]
+
+
+def _without_wpc(cfg):
+    """`cfg` with the per-channel weight change taken out (anchor back to 'min')."""
+    c = copy.deepcopy(cfg)
+    for path in SE1W_BLOCKS:
+        d = c
+        for k in path:
+            d = d[k]
+        xb = d["xblock_accum"]
+        assert {k: xb.pop(k) for k in WPC_KEYS} == WPC_KEYS
+        assert xb["in_exp_anchor"] == "max"
+        xb["in_exp_anchor"] = "min"
+    return c
 
 
 def _without_se1w(cfg):
@@ -315,6 +338,10 @@ def test_config_is_its_parent_plus_the_named_change(name):
         assert "w_exp_bits" not in json.dumps(par)
         assert "w_exp_bits" not in json.dumps(cfg["groups"]["convT_plain"])
         cfg = _without_se1w(cfg)
+    if name in WPC:
+        assert "w_quant" not in json.dumps(par)
+        assert "w_quant" not in json.dumps(cfg["groups"]["convT_plain"])
+        cfg = _without_wpc(cfg)
     if hw and not p_hw:
         _check_hw_keys_from_their_sources(cfg)
         cfg = _without_hw(cfg)
@@ -377,12 +404,19 @@ def test_quant_writes_grids_for_every_hw_layer_then_infers_from_them(name, tmp_p
     assert sorted(grids) == sorted(CONVS + (CONVT_HW if convT else []))
     for n, g in grids.items():
         assert isinstance(g["e_layer_min"], int) and isinstance(g["e_qa_out"], int), n
-        has_bases = "e_base_a" in g and "e_base_w" in g
-        assert has_bases == se4, f"{name}: {n} shared-exponent bases {g}"
+        if name in WPC:                 # int_pc weights: no weight register
+            assert "e_base_a" in g and "e_base_w" not in g, f"{name}: {n} {sorted(g)}"
+            assert [k for k in W_PC_GRID if k in g] == W_PC_GRID, f"{name}: {n}"
+        else:
+            has_bases = "e_base_a" in g and "e_base_w" in g
+            assert has_bases == se4, f"{name}: {n} shared-exponent bases {g}"
+            assert not [k for k in W_PC_GRID if k in g], f"{name}: {n}"
         assert ("static_shift" in g) == hw, f"{name}: {n} static_shift {g}"
         folded = hw and n in PLA_FOLDED
         assert [k for k in PLA_KEYS if k in g] == (PLA_KEYS if folded else []), \
             f"{name}: {n} PLA grid {sorted(g)}"
+        if folded and name in WPC:      # composite PCU multiply
+            assert g["pla_m_pos"] == g["w_pc_mult"] and g["pla_frac"] == g["w_pc_frac"]
         assert ("in_scale" in g) == (hw and n == FIRST), f"{name}: {n} in_scale"
     if hw:
         assert grids[FIRST]["in_scale"] > 0

@@ -39,7 +39,9 @@ from fixed_point.mx_fixed_point_hw import (hw_fxp_conv2d, resolve_out_window_bit
                                            block_exp_range, check_block_exp,
                                            check_static_shift, int_input,
                                            weight_exp_bits, WEIGHT_ANCHOR_HINT,
-                                           reround_low_blocks, zeroed_filters)
+                                           reround_low_blocks, zeroed_filters,
+                                           w_pc_params, w_pc_quant)
+from fixed_point.fxp_quant import _round_to_int
 
 # Activations PLA can fold into the PCU multiply: two segments split at 0.
 PLA_ACTS = (nn.PReLU, nn.LeakyReLU, nn.ReLU)
@@ -274,6 +276,11 @@ class MXConv2dHW(MXConv2d):
         the PCU static shift), `in_mode` 'int' (per-tensor int8 input, the
         first layer: q = round(x / in_scale), the scale folded into the
         weights, conv(q, W * s) == conv(q * s, W)).
+      - `xblock_accum.w_quant` 'int_pc': per output channel int8 weights
+        instead of MX (`w_pc_params`): the kernel gets q * 2^k_o, no weight
+        register; a 'free' scale's residual is the PCU multiply (one bin, or
+        merged into PLA; window off: a float multiply), hw_grids w_pc_*.
+        'free' trains with train_path 'fast' only.
       - `xblock_accum.train_path` 'fast' (default 'hw'): train mode runs a
         float conv on the same MX operands with the kernel's back half as
         fake-quant and its STE backward (`_fast_train_forward`); eval always
@@ -371,6 +378,10 @@ class MXConv2dHW(MXConv2d):
         self._pla_grid = None
         self._pla_bins_grid = None      # hw_grids pla_bin_* (bounds, scales, biases)
         self._pla_last = False          # the last forward applied PLA
+        # w_quant 'int_pc': hw_grids (frac, mult, exp), else from the weights
+        # (cached per weight version)
+        self._w_pc_grid = None
+        self._w_pc_cache = None
 
     def fold_pla(self, act):
         """Fold `act` (applied to this layer's output) into the PLA stage."""
@@ -386,6 +397,66 @@ class MXConv2dHW(MXConv2d):
             act.register_forward_hook(_pla_bypass)
             act._pla_hooked = True
         self._pla_act = (act,)
+
+    def w_pc_on(self):
+        """xblock_accum.w_quant 'int_pc': per-channel int weights."""
+        return _get_xblock_cfg(self).get("w_quant", "mx") == "int_pc"
+
+    def w_pc_free(self):
+        """int_pc with a 'free' scale: the residual is a PCU multiply."""
+        cfg = _get_xblock_cfg(self)
+        return (cfg.get("w_quant", "mx") == "int_pc"
+                and cfg.get("w_pc_scale", "free") == "free")
+
+    def w_pc_params(self, weight=None):
+        """(frac, mult, exp) of the per-channel int weights (int64 [O] on
+        the CPU): hw_grids w_pc_* if set, else `w_pc_params` of `weight`
+        (default the HW weight times the in_mode 'int' scale), cached per
+        weight version. With PLA folded under 'free', the composite slope *
+        mult must fit w_pc_mult_bits: frac leaves room for the largest
+        |slope|."""
+        if self._w_pc_grid is not None:
+            frac, mult, exp = self._w_pc_grid
+            if len(mult) != self.out_channels:
+                raise ValueError(
+                    f"hw_grids[{self._mx_layer_name!r}]: {len(mult)} w_pc "
+                    f"multipliers for {self.out_channels} channels")
+            return (int(frac), torch.tensor(mult, dtype=torch.int64),
+                    torch.tensor(exp, dtype=torch.int64))
+        cfg = _get_xblock_cfg(self)
+        slope = (max(1.0, float(self.pla_alpha().abs().max()))
+                 if self.pla_on() and self.w_pc_free() else 1.0)
+        key = (self.weight.data_ptr(), self.weight._version, self.in_scale, slope,
+               cfg.get("w_pc_scale", "free"), cfg.get("w_pc_calib", "max"),
+               int(cfg.get("w_pc_mult_bits", 8)))
+        if self._w_pc_cache is not None and self._w_pc_cache[0] == key:
+            return self._w_pc_cache[1]
+        if weight is None:
+            weight = self._hw_weight() * self._in_weight_scale()
+        params = w_pc_params(weight, self.mx_specs['w_elem_format'],
+                             cfg.get("w_pc_scale", "free"), cfg.get("w_pc_calib", "max"),
+                             int(cfg.get("w_pc_mult_bits", 8)), slope)
+        self._w_pc_cache = (key, params)
+        return params
+
+    def _w_pc_gain(self):
+        """[O] float64 CPU: the PCU gain mult * 2^-frac of 'free' int_pc."""
+        frac, mult, _ = self.w_pc_params()
+        return mult.to(torch.float64) * 2.0 ** -int(frac)
+
+    def _w_pc_pcu(self, e_acc):
+        """One-bin PCU of a 'free' int_pc layer without PLA: P = M_o * N +
+        round(b * 2^(frac - e_acc)) (half up, as the PLA bins' bias)."""
+        frac, mult, _ = self.w_pc_params()
+        O = mult.numel()
+        bias = self._hw_bias()
+        if bias is None:
+            biases = torch.zeros(O, dtype=torch.int64)
+        else:
+            biases = _bias_to_grid(bias, int(e_acc) - int(frac), True, "cpu")
+        return PLAParams(mult, mult, int(frac), "bins",
+                         torch.zeros(O, 0, dtype=torch.int64), mult.view(O, 1).clone(),
+                         biases.view(O, 1), _get_xblock_cfg(self).get("pla_bin_tie", "upper"))
 
     def pla_alpha(self):
         """Negative-side slope per output channel of the folded activation."""
@@ -416,6 +487,16 @@ class MXConv2dHW(MXConv2d):
         hw_grids pla_bin_* if set, else `pla_bins` of the bias on the
         accumulator grid `e_acc` (default e_layer_min)."""
         cfg = _get_xblock_cfg(self)
+        free = self.w_pc_free()
+        if free and self._pla_grid is not None:
+            # the grid's PLA multipliers already carry the weight gain
+            wfrac, wmult, _ = self.w_pc_params()
+            if self._w_pc_grid is None or int(self._pla_grid[0]) != wfrac \
+                    or list(self._pla_grid[1]) != wmult.tolist():
+                raise ValueError(
+                    f"hw_grids[{self._mx_layer_name!r}]: with w_quant 'int_pc' "
+                    f"'free', pla_frac / pla_m_pos must equal w_pc_frac / w_pc_mult "
+                    f"(the composite PCU multiply); regenerate the grids")
         if self._pla_grid is not None:
             frac, m_pos, m_neg = self._pla_grid
             if len(m_pos) != self.out_channels:
@@ -424,11 +505,25 @@ class MXConv2dHW(MXConv2d):
                     f"multipliers for {self.out_channels} channels")
             m_pos = torch.tensor(m_pos, dtype=torch.int64)
             m_neg = torch.tensor(m_neg, dtype=torch.int64)
+        elif free:
+            # composite PCU multiply: slope * M_o, on the weight's frac
+            frac, mult, _ = self.w_pc_params()
+            m_pos = mult.clone()
+            m_neg = _round_to_int(self.pla_alpha() * mult.to(torch.float64),
+                                  "half_up").to(torch.int64)
+            hi = (1 << (int(cfg.get("w_pc_mult_bits", 8)) - 1)) - 1
+            if int(m_neg.abs().max()) > hi or int(m_pos.max()) > hi:
+                raise ValueError(f"{self._mx_layer_name}: PLA slope * w_pc multiplier "
+                                 f"does not fit w_pc_mult_bits")
         else:
             m_pos, m_neg, frac = pla_multipliers(
                 self.pla_alpha(), int(cfg.get("pla_mult_bits", 8)),
                 cfg.get("pla_frac_bits"))
         mode = cfg.get("pla_bias", "bins")
+        if free and mode != "bins":
+            raise NotImplementedError(
+                f"{self._mx_layer_name}: w_quant 'int_pc' 'free' with PLA needs "
+                f"pla_bias 'bins' (got {mode!r})")
         if mode != "bins":
             return PLAParams(m_pos, m_neg, int(frac), mode)
         if self._pla_bins_grid is not None:
@@ -444,7 +539,8 @@ class MXConv2dHW(MXConv2d):
                     f"bins for {self.out_channels} channels")
         else:
             e = self.e_layer_min if e_acc is None else e_acc
-            bounds, scales, biases = pla_bins(m_pos, m_neg, self._hw_bias(), int(e), int(frac))
+            bounds, scales, biases = pla_bins(m_pos, m_neg, self._hw_bias(), int(e), int(frac),
+                                              gain=self._w_pc_gain() if free else None)
         return PLAParams(m_pos, m_neg, int(frac), mode, bounds, scales, biases,
                          cfg.get("pla_bin_tie", "upper"))
 
@@ -539,6 +635,13 @@ class MXConv2dHW(MXConv2d):
             bf_bias = None
 
         mr = self._mant_round()   # an int input is on the int8 lattice: exact either way
+        w_pc = self.w_pc_on()
+        w_free = w_pc and self.w_pc_free()
+        if w_free and self.training and cfg_early.get('train_path', 'hw') != 'fast' \
+                and getattr(self, '_calibration_state', None) is None:
+            raise NotImplementedError(
+                f"MXConv2dHW {name}: w_quant 'int_pc' 'free' trains with "
+                f"train_path 'fast' only (the kernel's STE has no PCU gain)")
         if npe:
             # Fake-quant with the NPE blockings so extract_mxint_{xblock,flatten}
             # recover a consistent lattice (and STE grads flow). Activation blocks
@@ -552,8 +655,19 @@ class MXConv2dHW(MXConv2d):
         else:
             qi = quantize_mx_op(bf_in, sp, elem_format=sp['a_elem_format'], axes=[1], **mr)
             qw = quantize_mx_op(bf_w, sp, elem_format=sp['w_elem_format'], axes=[1], **mr)
+        qw_eff = None                    # int_pc: q * s_o, the float weight
+        if w_pc:
+            # per output channel int codes (not MX): qw = q * 2^k_o for the
+            # kernel (exact on its lattice), gain = the PCU residual. STE.
+            frac, mult, exp = self.w_pc_params()
+            qk, gain = w_pc_quant(bf_w, frac, mult, exp, w_fmt,
+                                  'truncate' if mr else 'nearest')
+            g = gain.to(bf_w.dtype).view(-1, 1, 1, 1)
+            qw_eff = bf_w + (qk * g - bf_w).detach()
+            qw = qw_eff if not w_free else bf_w / g + (qk - bf_w / g).detach()
         if qw.dtype == torch.bfloat16 and qi.dtype != torch.bfloat16:
             qw = qw.to(qi.dtype)
+            qw_eff = None if qw_eff is None else qw_eff.to(qi.dtype)
         if self._tap_acc:
             self._last_qi, self._last_qw = qi.detach(), qw.detach()
 
@@ -563,7 +677,7 @@ class MXConv2dHW(MXConv2d):
         if cal is not None:
             cal.update(qi, qw, bs, fmt=a_fmt,
                        act_blockify=act_blockify, weight_blockify=weight_blockify)
-            out = self._fp32_blocked_forward(qi, qw, bf_bias)
+            out = self._fp32_blocked_forward(qi, qw if qw_eff is None else qw_eff, bf_bias)
             # With PLA the window sees the activated output.
             cal.update_out(self._pla_float(out) if self.pla_on() else out)
             return out
@@ -591,14 +705,17 @@ class MXConv2dHW(MXConv2d):
             hw_anchor = cfg.get('in_exp_anchor', 'max') == 'min' and hw_eval
             w_blk = weight_blockify if npe else 'channel'
             a_blk = act_blockify if npe else 'channel'
-            if self.e_base_w is None:
+            if w_pc:
+                pass                    # int_pc weights: no weight register
+            elif self.e_base_w is None:
                 if hw_anchor:
                     self._last_e_base_w = block_exp_range(qw, bs, w_blk)[0]
                 else:
                     e_w = floor_log2(float(qw.detach().abs().max()))
                     self._last_e_base_w = (None if e_w is None
                                            else e_w - ((1 << w_bits) - 1))
-            base_w = self.e_base_w if self.e_base_w is not None else self._last_e_base_w
+            base_w = (None if w_pc else
+                      self.e_base_w if self.e_base_w is not None else self._last_e_base_w)
             if hw_anchor:
                 base_a = self.e_base_a
             elif cfg.get('in_exp_anchor', 'max') == 'min':
@@ -639,7 +756,7 @@ class MXConv2dHW(MXConv2d):
             if self._tap_acc:
                 self._last_qi, self._last_qw = qi.detach(), qw.detach()
 
-        if hw_eval and cfg.get('w_exp_bits') is not None:
+        if hw_eval and cfg.get('w_exp_bits') is not None and not w_pc:
             self._count_zeroed(weight, qw, name, verbose)
 
         e_min = self.e_layer_min if self.e_layer_min is not None else cfg.get('e_layer_min')
@@ -693,14 +810,25 @@ class MXConv2dHW(MXConv2d):
 
         win_bits = resolve_out_window_bits(cfg, a_fmt) if apply_win else None
         sat_word = out_window_sat_word(cfg, a_fmt) if apply_win else None
+        # int_pc 'free': the gain is the PCU multiply. PLA merges it (composite
+        # multipliers); else a one-bin PCU with the window, a float multiply
+        # without it (the kernel then runs bias-free, the bias added after).
+        pcu = None
+        gain_after = False
+        if apply_pla:
+            pcu = self.pla_params(int(e_min))
+        elif w_free and apply_win:
+            pcu = self._w_pc_pcu(int(e_min))
+        elif w_free:
+            gain_after = True
         if fast:
             out, sat_count, total = self._fast_train_forward(
-                qi, qw, bf_bias, int(e_min), cfg, e_qa_out, win_bits, sat_word)
+                qi, qw if qw_eff is None else qw_eff, bf_bias, int(e_min), cfg, e_qa_out, win_bits, sat_word)
         else:
             stats = {"want_acc": True} if self._tap_acc else {}
             geom = self._hw_geom()
             out = hw_fxp_conv2d(
-                qi, qw, bf_bias,
+                qi, qw, None if gain_after else bf_bias,
                 e_layer_min=int(e_min),
                 bs=bs,
                 bits=cfg['bits'],
@@ -720,7 +848,7 @@ class MXConv2dHW(MXConv2d):
                 e_qa_out=e_qa_out,
                 win_bits=win_bits,
                 out_round=cfg.get('out_round', 'floor'),
-                pla=self.pla_params(int(e_min)) if apply_pla else None,
+                pla=pcu,
                 bias_round=cfg.get('bias_round', 'even'),
                 sat_word=sat_word,
             )
@@ -733,6 +861,11 @@ class MXConv2dHW(MXConv2d):
                                        + int(stats.get('win_sat_count', 0)))
             sat_count = int(stats.get('sat_count', 0))
             total = int(stats.get('total', 0))
+            if gain_after:
+                g = self._w_pc_gain().to(device=out.device, dtype=out.dtype)
+                out = out * g.view(1, -1, 1, 1)
+                if bf_bias is not None:
+                    out = out + bf_bias.to(out.dtype).view(1, -1, 1, 1)
             if raise_over and sat_count:
                 raise RuntimeError(
                     f"MXConv2dHW {name}: {sat_count}/{total} outputs overflowed the "

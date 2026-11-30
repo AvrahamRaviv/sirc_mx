@@ -23,6 +23,13 @@ Names are the ones in "layers". Per layer:
   in_scale     only with xblock_accum.in_mode 'int' (float > 0): the
                per-tensor scale of the int8 first-layer input, q = round(x /
                in_scale); non-POT allowed
+  w_pc_frac    only with xblock_accum.w_quant 'int_pc' (per-channel int8
+               weights): fraction bits of w_pc_mult (0 with w_pc_scale 'pot')
+  w_pc_mult    per output channel (list of int >= 1): the PCU multiplier of
+               the weight scale, s_o = w_pc_mult * 2^(w_pc_exp - w_pc_frac)
+  w_pc_exp     per output channel (list of int): the weight scale exponent,
+               the kernel's weight is q * 2^w_pc_exp. With PLA and 'free',
+               pla_m_pos == w_pc_mult (the composite multiply)
   pla_frac     only with xblock_accum.pla: fraction bits of the PLA multipliers
   pla_m_pos    per output channel (list of int): multiplier for a word >= 0
   pla_m_neg    per output channel (list of int): multiplier for a word < 0
@@ -47,10 +54,12 @@ import json
 HW_GRID_KEYS = ("e_layer_min", "e_qa_out", "win_bits", "shift_out",
                 "e_base_a", "e_base_w", "calls", "static_shift", "in_scale",
                 "pla_frac", "pla_m_pos", "pla_m_neg",
-                "pla_bin_bounds", "pla_bin_scales", "pla_bin_biases")
+                "pla_bin_bounds", "pla_bin_scales", "pla_bin_biases",
+                "w_pc_frac", "w_pc_mult", "w_pc_exp")
 _REQUIRED = ("e_layer_min", "e_qa_out")
 _PLA_KEYS = ("pla_frac", "pla_m_pos", "pla_m_neg")
-_LIST_KEYS = ("pla_m_pos", "pla_m_neg")
+_LIST_KEYS = ("pla_m_pos", "pla_m_neg", "w_pc_mult", "w_pc_exp")
+_W_PC_KEYS = ("w_pc_frac", "w_pc_mult", "w_pc_exp")
 _BIN_KEYS = ("pla_bin_bounds", "pla_bin_scales", "pla_bin_biases")
 
 
@@ -100,6 +109,17 @@ def check_hw_grid(name, entry, win_bits=None):
                              f"lengths differ")
         if entry["pla_frac"] < 0:
             raise ValueError(f"hw_grids[{name!r}]: pla_frac must be >= 0")
+    wpc = [k for k in _W_PC_KEYS if k in entry]
+    if wpc and len(wpc) != len(_W_PC_KEYS):
+        raise ValueError(f"hw_grids[{name!r}]: per-channel weights need all of "
+                         f"{list(_W_PC_KEYS)}, got {wpc}")
+    if wpc:
+        if len(entry["w_pc_mult"]) != len(entry["w_pc_exp"]):
+            raise ValueError(f"hw_grids[{name!r}]: w_pc_mult and w_pc_exp "
+                             f"lengths differ")
+        if entry["w_pc_frac"] < 0 or min(entry["w_pc_mult"]) < 1:
+            raise ValueError(f"hw_grids[{name!r}]: w_pc_frac must be >= 0 and "
+                             f"w_pc_mult >= 1")
     bins = [k for k in _BIN_KEYS if k in entry]
     if bins and (len(bins) != len(_BIN_KEYS) or not pla):
         raise ValueError(f"hw_grids[{name!r}]: PLA bins need all of "

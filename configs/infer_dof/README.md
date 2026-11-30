@@ -12,6 +12,7 @@ the config and never calibrates. Every change reuses the keys of an existing con
 | `se4_warp_convT.json` | `se4.json` + both changes above | both of the above |
 | `se4_warp_convT_hw.json` | `se4_warp_convT.json` + every HW behaviour the lib has today (below, "Gaps to HW"): from `mx_config_dof_run_hw_exact.json` the `xblock_accum` keys `pla: "infer"`, `pla_bias: "bins"`, `bias_round: "half_up"`, `out_round: "nearest"`, `out_margin_bits: 1`, `in_exp_anchor: "min"`, `static_shift_bits: 7`, the `input_layer` group on `model.feature_pyramid_extractor.convs.0.0.0` (`in_mode: "int"`, `in_int_scale: "free"`, its other keys this config's global ones) and the model `out_quant` entry (Q8.8); from `mx_config_npe_e4.json` the warp `output` fxp (int8, `calibrate: true`, `pow2: false`); fxp `round: "half_up"` on the warp reference, grid and output and the model `out_quant` (2026-11-17) | as se4_warp_convT, each entry also holds `static_shift`; the PLA entries `pla_frac`, `pla_m_pos`, `pla_m_neg`, `pla_bin_bounds`, `pla_bin_scales`, `pla_bin_biases` on each folded layer; `in_scale` on the first layer; the warp output scale per call site, in the warp entry |
 | `se4_warp_convT_hw_se1w.json` | `se4_warp_convT_hw.json` + SE=1 weights (owner 2026-11-25): `xblock_accum.w_exp_bits: 1` and `in_exp_anchor: "max"` in the global block and in the `input_layer` group (`"min"` raises with SE=1; the full HW run above already used `"max"`). Activations keep the 4-bit register. The `convT_plain` group (the grouped `convtranspose_2`, plain MX) is unchanged: it has no HW path, so no weight register. The lib runs it as this row says; the HW emulator differs from it under `in_exp_anchor: "max"` (with SE=1 or e4 weights), the max-anchor gap in `configs/README.md`, "SE=1 weights" | as se4_warp_convT_hw; each `e_base_w` is the layer's top weight block exponent minus 1 (2 codes) |
+| `se4_warp_convT_hw_wpc.json` | `se4_warp_convT_hw.json` + per-channel int8 weights, not MX (owner 2026-11-30): `xblock_accum.w_quant: "int_pc"`, `w_pc_scale: "free"`, `w_pc_calib: "max"` and `in_exp_anchor: "max"` in the global block and in the `input_layer` group (as `se1w`; the full HW run above used `"max"`). Per output channel q = round(w / s_o), s_o = M_o * 2^(k_o - 6) >= max|w_o| / 127, M_o in [64, 127]: the kernel gets q * 2^k_o (no weight register), M_o is the PCU multiply (merged into the PLA bins on the 30 folded convs, one bin on the 3 `conv1`). Activations keep the 4-bit register. `convT_plain` unchanged (plain MX) | as se4_warp_convT_hw, without `e_base_w`; each entry also holds `w_pc_frac`, `w_pc_mult`, `w_pc_exp`; on folded layers `pla_m_pos` = `w_pc_mult` |
 
 Base and the 4-bit exponent:
 - In `base.json` no ConvTranspose2d is in `layers`, so they all run FP32. Its `convT: "hw"` and its
@@ -21,8 +22,9 @@ Base and the 4-bit exponent:
   to the grids). The MX scale code width, `scale_bits`, stays 8. `mx_config_npe_e4.json`, a sim config,
   uses the other meaning, `scale_bits: 4`, which adds nothing to the grids.
 
-Not made: 5 w_int8, 6 se4_w_int8 (plain INT8 weights): deferred by the owner 2026-11-10. Weights stay MX
-int8: with the 4-bit shared exponent in the se4 configs, with a 1-bit one (SE=1) in `se4_warp_convT_hw_se1w`.
+Plain INT8 weights (5 w_int8, 6 se4_w_int8, deferred by the owner 2026-11-10): per output channel in
+`se4_warp_convT_hw_wpc` (2026-11-30). Elsewhere weights stay MX int8: with the 4-bit shared exponent in the se4
+configs, with a 1-bit one (SE=1) in `se4_warp_convT_hw_se1w`.
 
 ## Results (DOF infer, owner's runs 2026-11-18)
 

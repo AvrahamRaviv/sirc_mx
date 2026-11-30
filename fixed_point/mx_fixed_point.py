@@ -22,6 +22,9 @@ _VALID_BIAS_ROUND = ("even", "half_up")
 _VALID_IN_EXP_ANCHOR = ("max", "min")
 _VALID_IN_MODE = ("mx", "int")
 _VALID_IN_INT_SCALE = ("free", "pot")
+_VALID_W_QUANT = ("mx", "int_pc")
+_VALID_W_PC_SCALE = ("free", "pot")
+_VALID_W_PC_CALIB = ("max", "mse")
 _VALID_TRAIN_PATH = ("hw", "fast")
 
 
@@ -191,6 +194,20 @@ XBLOCK_ACCUM_DEFAULTS = {
                                   # weight span violation raises in eval in both
                                   # overflow modes. SE=1 weights: 1 (needs
                                   # in_exp_anchor 'max')
+    # Weight quantization on the HW conv path. 'mx' (default): MX blocks, as
+    # always. 'int_pc': per output channel int8 (not MX): q = clamp(round(w /
+    # s_o), +-127), s_o calibrated from the weights (w_pc_calib). The kernel
+    # gets q * 2^k_o (k_o the scale's per-channel exponent, exact on the MX
+    # lattice, no weight register); a 'free' scale's residual M_o * 2^-frac
+    # is the PCU multiply in front of the window (merged with PLA). hw_grids
+    # w_pc_frac / w_pc_mult / w_pc_exp hold it for inference.
+    "w_quant": "mx",
+    "w_pc_scale": "free",         # 'free' (s_o = max|w_o| / 127, residual in the
+                                  # PCU) or 'pot' (smallest 2^k_o, no PCU multiply)
+    "w_pc_calib": "max",          # 'max' (no clipping) or 'mse' (per-channel clip
+                                  # ratio minimizing the weight MSE)
+    "w_pc_mult_bits": 8,          # signed width of the PCU multiplier (with PLA:
+                                  # the composite slope * M_o)
     # ConvTranspose2d under hw_fixed_point: 'plain' keeps plain MXConvTranspose2d,
     # 'hw' builds MXConvTranspose2dHW (zero-insert conv on the MXConv2dHW path).
     # Grouped convT stays plain either way.
@@ -394,6 +411,27 @@ def normalize_xblock_accum(value):
                 raise ValueError(f"xblock_accum.w_exp_bits {web} > in_exp_bits "
                                  f"{cfg['in_exp_bits']}: the weight codes sit in the "
                                  f"in_exp_bits container")
+        if cfg["w_quant"] not in _VALID_W_QUANT:
+            raise ValueError(f"xblock_accum.w_quant must be in {_VALID_W_QUANT}, "
+                             f"got {cfg['w_quant']!r}")
+        if cfg["w_pc_scale"] not in _VALID_W_PC_SCALE:
+            raise ValueError(f"xblock_accum.w_pc_scale must be in {_VALID_W_PC_SCALE}, "
+                             f"got {cfg['w_pc_scale']!r}")
+        if cfg["w_pc_calib"] not in _VALID_W_PC_CALIB:
+            raise ValueError(f"xblock_accum.w_pc_calib must be in {_VALID_W_PC_CALIB}, "
+                             f"got {cfg['w_pc_calib']!r}")
+        wmb = cfg["w_pc_mult_bits"]
+        if isinstance(wmb, bool) or not isinstance(wmb, int) or not 3 <= wmb <= 16:
+            raise ValueError(f"xblock_accum.w_pc_mult_bits must be int in [3, 16], "
+                             f"got {wmb!r}")
+        if cfg["w_quant"] == "int_pc":
+            if web is not None:
+                raise ValueError("xblock_accum.w_exp_bits is the MX weight register; "
+                                 "w_quant 'int_pc' weights have none")
+            if cfg["w_pc_scale"] == "free" and cfg["bits"] + wmb > 62:
+                raise ValueError(
+                    f"xblock_accum: bits + w_pc_mult_bits = {cfg['bits'] + wmb} "
+                    f"does not fit the int64 emulation (max 62)")
         if not isinstance(cfg["out_margin_bits"], int) or cfg["out_margin_bits"] < 0:
             raise ValueError(
                 f"xblock_accum.out_margin_bits must be a non-negative int, "

@@ -409,6 +409,13 @@ microxcaling). The accumulator keeps raising (HW wraps it).
 `w_exp_bits: 1` (SE=1 weights, needs `in_exp_anchor: "max"`) narrows the
 weight register only; the weights then round once (`configs/README.md`,
 "SE=1 weights").
+`w_quant: "int_pc"` replaces the MX weights by per-output-channel int8 (no
+weight register): q = round(w / s_o), s_o = M_o * 2^(k_o - frac) >= max|w_o| /
+127 (`w_pc_calib: "mse"` clips per channel instead). The kernel gets q * 2^k_o;
+with `w_pc_scale: "free"` (default) M_o is a `w_pc_mult_bits` (8) PCU multiply,
+merged into the PLA bins when an activation is folded; `"pot"` has M_o = 1.
+hw_grids `w_pc_frac` / `w_pc_mult` / `w_pc_exp`. `"free"` trains with
+`train_path: "fast"` only. DOF config `configs/infer_dof/se4_warp_convT_hw_wpc.json`.
 `mant_round: "truncate"` is what HW silicon does today (Q1); it costs ~10 dB
 on a 4-layer DOF-shaped net and is under discussion with HW, so the default
 stays `"nearest"`.

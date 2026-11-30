@@ -373,7 +373,7 @@ def _bias_to_grid(bias_fp, e_grid, half_up, device):
     return _round_to_int(v, "half_up" if half_up else "half_even").to(torch.int64)
 
 
-def pla_bins(m_pos, m_neg, bias_fp, e_acc, frac):
+def pla_bins(m_pos, m_neg, bias_fp, e_acc, frac, gain=None):
     """(bounds, scales, biases) of the two-bin HW form of y = z (z >= 0),
     alpha * z (z < 0) on z = N * 2^e_acc + b (PReLU / LeakyReLU / ReLU).
 
@@ -381,7 +381,12 @@ def pla_bins(m_pos, m_neg, bias_fp, e_acc, frac):
     2^-e_acc + 0.5) the accumulator bias of 'pre', so both pick the same
     segment. B_k = floor(m_k * b * 2^-e_acc + 0.5) on the grid 2^(e_acc -
     frac), offline, round half up as the HW bias. 'pre' instead has m_k *
-    b_acc; the two differ by at most m_k / 2 + 1/2 there."""
+    b_acc; the two differ by at most m_k / 2 + 1/2 there.
+
+    `gain` [O] (per-channel int weights, w_quant 'int_pc' 'free'): the real
+    pre-activation is gain * N * 2^e_acc + b, and m_pos / m_neg already
+    carry it (slope * M). The bias then counts in N units, b / gain: bounds
+    -round(v / gain), B_k = round(m_k * v / gain). None = 1, as before."""
     m_pos = m_pos.to(torch.int64).cpu()
     m_neg = m_neg.to(torch.int64).cpu()
     scales = torch.stack([m_neg, m_pos], 1)
@@ -389,6 +394,8 @@ def pla_bins(m_pos, m_neg, bias_fp, e_acc, frac):
         z = torch.zeros_like(m_pos)
         return z.view(-1, 1), scales, torch.zeros_like(scales)
     v = bias_fp.detach().to(torch.float64).cpu().flatten() * float(2.0 ** (-int(e_acc)))
+    if gain is not None:
+        v = v / torch.as_tensor(gain).detach().to(torch.float64).cpu().flatten()
     b_acc = _round_to_int(v, "half_up").to(torch.int64)
     biases = _round_to_int(scales.to(torch.float64) * v.view(-1, 1), "half_up").to(torch.int64)
     return (-b_acc).view(-1, 1), scales, biases
@@ -545,6 +552,95 @@ def zeroed_filters(w, qw):
     nz = w.detach().reshape(O, -1).abs().amax(1) > 0
     dead = qw.detach().reshape(O, -1).abs().amax(1) == 0
     return int((nz & dead).sum().item())
+
+
+# --- per-channel int weights (xblock_accum.w_quant 'int_pc') -----------------
+
+def w_pc_scale_ideal(w, fmt="int8", calib="max"):
+    """Per output channel (dim 0) scale of `fmt` int codes, float64 [O] on
+    w's device (0 for an all-zero filter). 'max': max|w_o| / max_int, no
+    clipping. 'mse': that times the clip ratio in [0.5, 1] (101 steps) that
+    minimizes the filter's squared error, round half away."""
+    _, _, max_val, _ = _int_format_params(fmt)
+    O = w.shape[0]
+    flat = w.detach().reshape(O, -1).to(torch.float64)
+    s = flat.abs().amax(1) / max_val
+    if calib == "max":
+        return s
+    if calib != "mse":
+        raise ValueError(f"w_pc_calib must be 'max' or 'mse', got {calib!r}")
+    best_s, best_e = s.clone(), None
+    safe = torch.where(s > 0, s, torch.ones_like(s))
+    for r in torch.linspace(0.5, 1.0, 101, dtype=torch.float64).tolist():
+        sc = (safe * r).view(-1, 1)
+        q = _round_to_int(flat / sc, "half_away").clamp(-max_val, max_val)
+        err = ((q * sc - flat) ** 2).sum(1)
+        if best_e is None:
+            best_s, best_e = s * r, err
+        else:
+            better = err < best_e
+            best_s = torch.where(better, s * r, best_s)
+            best_e = torch.where(better, err, best_e)
+    return best_s
+
+
+def w_pc_params(w, fmt="int8", scale="free", calib="max", mult_bits=8, slope_max=1.0):
+    """(frac, mult, exp) of per-channel int weights: the scale of filter o is
+    s_o = mult_o * 2^(exp_o - frac), int64 [O] tensors on the CPU.
+
+    'pot': mult 1, frac 0, exp_o = ceil(log2(ideal s_o)): a per-filter
+    exponent only. 'free': exp_o = floor(log2(ideal s_o)), mult_o =
+    ceil(ideal / 2^exp_o * 2^frac), a signed `mult_bits` PCU multiplier with
+    frac = mult_bits - 2 - ceil(log2(slope_max)) (`slope_max` the largest
+    |slope| of a PLA fold that multiplies it; a 2^(frac+1) carry bumps exp).
+    ceil keeps s_o >= the ideal one, so no code clips. All-zero filter: exp
+    0, mult 2^frac (gain 1)."""
+    s = w_pc_scale_ideal(w, fmt, calib).cpu()
+    nz = s > 0
+    m, e = torch.frexp(torch.where(nz, s, torch.ones_like(s)))   # s = m 2^e, m in [0.5, 1)
+    e = e.to(torch.int64)
+    if scale == "pot":
+        k = torch.where(m == 0.5, e - 1, e)                       # ceil(log2 s)
+        k = torch.where(nz, k, torch.zeros_like(k))
+        return 0, torch.ones_like(k), k
+    if scale != "free":
+        raise ValueError(f"w_pc_scale must be 'free' or 'pot', got {scale!r}")
+    import math
+    extra = max(0, math.ceil(math.log2(float(slope_max)))) if slope_max > 1 else 0
+    frac = int(mult_bits) - 2 - extra
+    if frac < 0:
+        raise ValueError(f"w_pc: PLA slope {slope_max:.4g} leaves no fraction bits "
+                         f"in a {mult_bits}b PCU multiplier (w_pc_mult_bits)")
+    k = e - 1                                                     # floor(log2 s)
+    M = torch.ceil(2.0 * m * 2.0 ** frac).to(torch.int64)          # r = 2m in [1, 2)
+    carry = M >= (1 << (frac + 1))
+    M = torch.where(carry, torch.full_like(M, 1 << frac), M)
+    k = torch.where(carry, k + 1, k)
+    M = torch.where(nz, M, torch.full_like(M, 1 << frac))
+    k = torch.where(nz, k, torch.zeros_like(k))
+    return frac, M, k
+
+
+def w_pc_quant(w, frac, mult, exp, fmt="int8", round="nearest"):
+    """(qk, gain) of per-channel int weights with scales mult * 2^(exp - frac).
+
+    q = clamp(round(w / s_o), +-max_int) ('nearest': half away, 'truncate':
+    toward zero). qk = q * 2^exp_o in w's dtype: what the kernel consumes, on
+    the MX lattice and exact (|q| <= 127; `extract_mxint_flatten` decodes it
+    without loss whatever its blocks). gain [O] = mult * 2^-frac on w's
+    device: the PCU's per-channel multiply, qk * gain = q * s_o."""
+    _, _, max_val, _ = _int_format_params(fmt)
+    dev = w.device
+    shape = (-1,) + (1,) * (w.dim() - 1)
+    mult = torch.as_tensor(mult, dtype=torch.int64)
+    exp = torch.as_tensor(exp, dtype=torch.int64)
+    s = (mult.to(torch.float64) * torch.pow(2.0, (exp - int(frac)).to(torch.float64)))
+    q = _round_to_int(w.detach().to(torch.float64) / s.to(dev).view(shape),
+                      "trunc" if round == "truncate" else "half_away")
+    q = q.clamp(-max_val, max_val)
+    qk = (q * torch.pow(2.0, exp.to(torch.float64)).to(dev).view(shape)).to(w.dtype)
+    gain = (mult.to(torch.float64) * 2.0 ** -int(frac)).to(dev)
+    return qk, gain
 
 
 def static_shift_of(e_qa_out, fmt='int8'):
@@ -1475,8 +1571,9 @@ def calibrate_hw_grids(model, data_iter, num_batches=8, forward_fn=None,
                 base_a = (st.min_nz_ea if min_anchor
                           else floor_log2(st.in_absmax) - span)
                 _set_grid(m, "e_base_a", base_a, "calib")
-        e_base_w = m.e_base_w
-        if span is not None and e_base_w is None:
+        w_pc = cfg.get("w_quant", "mx") == "int_pc"
+        e_base_w = None if w_pc else m.e_base_w
+        if span is not None and e_base_w is None and not w_pc:
             # live in forward
             e_base_w = st.min_nz_ew if min_anchor else floor_log2(st.w_absmax) - span_w
         if force or m.e_layer_min is None:
@@ -1552,7 +1649,8 @@ def export_hw_grids(model):
     """{layer name: {e_layer_min, e_qa_out, win_bits, shift_out}} for every
     `MXConv2dHW` in `model` - the config's "hw_grids" section (see
     `fixed_point.hw_grids`), plus static_shift (xblock_accum.static_shift_bits),
-    in_scale (in_mode 'int'), pla_frac / pla_m_pos / pla_m_neg (and the
+    in_scale (in_mode 'int'), w_pc_frac / w_pc_mult / w_pc_exp (w_quant
+    'int_pc'), pla_frac / pla_m_pos / pla_m_neg (and the
     pla_bin_* lists with pla_bias 'bins') for a
     layer with PLA folded. Raises if a layer has no grid yet."""
     from mx_layers_blocked import MXConv2dHW, _get_xblock_cfg
@@ -1591,7 +1689,12 @@ def export_hw_grids(model):
                 missing.append(name)
                 continue
             entry["e_base_a"] = int(m.e_base_a)
-            entry["e_base_w"] = int(m.weight_exp_base())
+            if not m.w_pc_on():         # int_pc weights have no register
+                entry["e_base_w"] = int(m.weight_exp_base())
+        if m.w_pc_on():
+            frac, mult, exp = m.w_pc_params()
+            entry.update(w_pc_frac=int(frac), w_pc_mult=[int(v) for v in mult.tolist()],
+                         w_pc_exp=[int(v) for v in exp.tolist()])
         if m.pla_on():
             pla = m.pla_params()
             entry.update(pla_frac=int(pla.frac),
