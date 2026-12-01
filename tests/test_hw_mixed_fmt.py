@@ -126,3 +126,19 @@ def test_acc_bits_survive_replicas():
         rep(T._data(1)[0])
     (row,) = report_acc_bits(model).values()
     assert row["calls"] == 1 and row["final"] > 1
+
+
+def test_acc_bits_paths():
+    """Train mode is tracked too and named in the report."""
+    from fixed_point.mx_fixed_point_hw import report_acc_bits, track_acc_bits
+    model = T._model(train_path="fast")
+    track_acc_bits(model)
+    model.train()
+    with torch.no_grad():
+        model(T._data(1)[0])
+    model.eval()
+    with torch.no_grad():
+        model(T._data(1)[0])
+    (row,) = report_acc_bits(model).values()
+    assert row["paths"] == {"forward": 2, "train_fast": 1, "hw": 1}, row
+    assert row["calls"] == 2 and row["final"] > 1

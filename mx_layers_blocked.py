@@ -558,8 +558,16 @@ class MXConv2dHW(MXConv2d):
         when the last forward applied PLA, so the two compare like for like."""
         return self._pla_float(y) if self._pla_last else y
 
+    def _acc_note(self, path):
+        """Count a forward by the path it took (tracking on only)."""
+        life = self._acc_bits_life
+        if life is not None:
+            life["paths"][path] = life["paths"].get(path, 0) + 1
+
     def forward(self, x):
+        self._acc_note("forward")
         if self.mx_none:
+            self._acc_note("skip:mx_none")
             return super()._conv_forward(x, self.weight, self.bias)
 
         assert self.groups == 1, "MXConv2dHW: groups != 1 not supported"
@@ -587,6 +595,7 @@ class MXConv2dHW(MXConv2d):
             if obs is not None:
                 # in_scale pre-sweep: observe the raw input, run a float conv.
                 obs[0] = max(obs[0], float(x.detach().abs().max()))
+                self._acc_note("skip:in_scale_sweep")
                 return self._geometry_conv(x, self._hw_weight(), self.bias, dense=True)
             if self.in_scale is not None:
                 x = int_input(x, self.in_scale, check=raise_over, what=f"MXConv2dHW {name}")
@@ -680,6 +689,7 @@ class MXConv2dHW(MXConv2d):
             out = self._fp32_blocked_forward(qi, qw if qw_eff is None else qw_eff, bf_bias)
             # With PLA the window sees the activated output.
             cal.update_out(self._pla_float(out) if self.pla_on() else out)
+            self._acc_note("skip:calibration")
             return out
 
         cfg = _get_xblock_cfg(self)
@@ -822,7 +832,8 @@ class MXConv2dHW(MXConv2d):
             pcu = self._w_pc_pcu(int(e_min))
         elif w_free:
             gain_after = True
-        if self._acc_bits_life is not None and not fast:
+        if self._acc_bits_life is not None:
+            self._acc_note("train_fast" if fast else "hw")
             self._track_acc_bits(qi, qw, None if gain_after else bf_bias, int(e_min))
         if fast:
             out, sat_count, total = self._fast_train_forward(
@@ -1001,7 +1012,7 @@ class MXConv2dHW(MXConv2d):
 
     @torch.no_grad()
     def _track_acc_bits(self, qi, qw, bias, e_min):
-        """Update `_acc_bits_life` [final, bound, calls], final/bound in LSBs of 2^e_min: the
+        """Update `_acc_bits_life` {final, bound, calls}, final/bound in LSBs of 2^e_min: the
         final word |sum + bias| and |bias| + sum|products|, which no partial
         sum of any order exceeds. Float conv of the kernel operands: exact
         to fp32 rounding, plenty for a bit count."""
@@ -1013,9 +1024,9 @@ class MXConv2dHW(MXConv2d):
         # In place: DataParallel replicas share this list (shallow __dict__
         # copy), so a reassignment on a replica would be lost.
         life = self._acc_bits_life
-        life[0] = max(life[0], float(fin.abs().amax()) * lsb)
-        life[1] = max(life[1], float(bnd.amax()) * lsb)
-        life[2] += 1
+        life["final"] = max(life["final"], float(fin.abs().amax()) * lsb)
+        life["bound"] = max(life["bound"], float(bnd.amax()) * lsb)
+        life["calls"] += 1
 
     def _float_conv(self, qi, qw, bias, dense=False):
         """`_geometry_conv` in fp32 with autocast off: under AMP, or on a
