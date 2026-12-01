@@ -152,9 +152,24 @@ def _without_a4(cfg):
     return c
 
 
+# Owner 2026-12-01: w_pc_exp_span 8 (dead filters) in se4_warp_convT_hw_wpc_dw
+# only, global block and input_layer group; its int4 children predate it.
+SPAN_BLOCKS = (("mx_specs",), ("groups", "input_layer"))
+
+
+def _strip_span(cfg):
+    c = copy.deepcopy(cfg)
+    for path in SPAN_BLOCKS:
+        d = c
+        for k in path:
+            d = d[k]
+        assert d["xblock_accum"].pop("w_pc_exp_span") == 8
+    return c
+
+
 def _without_dw(cfg, par):
     """`cfg` with the dw change taken out: headroom back, convT_plain back."""
-    c = copy.deepcopy(cfg)
+    c = _strip_span(cfg)
     xb = c["groups"]["input_layer"]["xblock_accum"]
     assert xb["acc_headroom_bits"] == 8
     xb["acc_headroom_bits"] = par["groups"]["input_layer"]["xblock_accum"]["acc_headroom_bits"]
@@ -393,10 +408,10 @@ def test_config_is_its_parent_plus_the_named_change(name):
     cfg, par = _load(name), _load(parent)
     p_convT, p_warp, p_se4, p_hw = EXPECTED[parent][1:]
     if name in A4:
-        assert _without_a4(cfg) == par
+        assert _without_a4(cfg) == _strip_span(par)
         return
     if name in A4CONV:
-        assert _without_a4conv(cfg, A4CONV[name]) == par
+        assert _without_a4conv(cfg, A4CONV[name]) == _strip_span(par)
         return
     if name in DW:
         assert _without_dw(cfg, par) == par
