@@ -643,18 +643,27 @@ def w_pc_quant(w, frac, mult, exp, fmt="int8", round="nearest"):
     return qk, gain
 
 
-def static_shift_of(e_qa_out, fmt='int8'):
+def two_bias_of(fmt='int8', w_fmt=None):
+    """mb_a + mb_w: the product grid 2^(Ea + Ew - two_bias). `w_fmt` None =
+    `fmt` (2 * mant_bias, 12 for int8)."""
+    _, mb_a, _, _ = _int_format_params(fmt)
+    _, mb_w, _, _ = _int_format_params(fmt if w_fmt is None else w_fmt)
+    return int(mb_a) + int(mb_w)
+
+
+def static_shift_of(e_qa_out, fmt='int8', w_fmt=None):
     """HW PCU static shift of an output grid. The PCU writes its output on the
     fixed grid 2^-(2*mant_bias) (2^-12 for int8) after shifting the word by
     s + 2*mant_bias + E_acc, positive = left (`pcu_div`), so the output grid
-    is 2^-(2*mant_bias + s): s = -(e_qa_out + 2*mant_bias)."""
-    _, mant_bias, _, _ = _int_format_params(fmt)
-    return -(int(e_qa_out) + 2 * mant_bias)
+    is 2^-(2*mant_bias + s): s = -(e_qa_out + 2*mant_bias). Mixed a/w formats
+    (`w_fmt`) use mb_a + mb_w for 2*mant_bias (assumed: the PCU grid follows
+    the product grid)."""
+    return -(int(e_qa_out) + two_bias_of(fmt, w_fmt))
 
 
-def check_static_shift(e_qa_out, bits, fmt='int8', what="layer"):
+def check_static_shift(e_qa_out, bits, fmt='int8', what="layer", w_fmt=None):
     """`static_shift_of(e_qa_out)` if it fits a signed `bits` field, else raise."""
-    sh = static_shift_of(e_qa_out, fmt)
+    sh = static_shift_of(e_qa_out, fmt, w_fmt)
     lo, hi = signed_range(bits)
     if not lo <= sh <= hi:
         raise ValueError(
@@ -748,6 +757,7 @@ def _hw_fxp_conv2d_ref(
     mant_bias=MANTISSA_BIAS,
     return_acc=False,
     e_qa_out=None, win_bits=None, out_round="floor", win_sink=None,
+    w_mant_bias=None,
     pla=None, bias_round="even", sat_word=None,
 ):
     """Pure-torch reference for the HW fixed-point conv2d kernel.
@@ -808,7 +818,8 @@ def _hw_fxp_conv2d_ref(
     Ew64 = Ew.view(O, nb, kK).to(torch.int64)  # [O, nb, kK] (flatten kH*kW)
 
     lo, hi = signed_range(bits)
-    two_bias = 2 * int(mant_bias)
+    # Product grid 2^(Ea - mb_a + Ew - mb_w): mixed a/w formats add the biases.
+    two_bias = int(mant_bias) + int(mant_bias if w_mant_bias is None else w_mant_bias)
     e_min = int(e_layer_min)
 
     device = qi_i8.device
@@ -881,7 +892,7 @@ def _hw_fxp_conv2d_ref_npe(
     bits, sat_mode,
     bias_fp=None, mant_bias=MANTISSA_BIAS, return_acc=False,
     e_qa_out=None, win_bits=None, out_round="floor", win_sink=None,
-    pla=None, bias_round="even", sat_word=None,
+    pla=None, bias_round="even", sat_word=None, w_mant_bias=None,
 ):
     """NPE reference: the two operands carry independent, full-resolution
     per-element shared exponents (weight = flatten-block, act = X-block). This
@@ -902,8 +913,8 @@ def _hw_fxp_conv2d_ref_npe(
         qi_i8, qw_i8, Ea_full, Ew_full,
         e_layer_min, stride, padding, dilation,
         bs=1, bits=bits, sat_mode=sat_mode,
-        bias_fp=bias_fp, mant_bias=mant_bias, return_acc=return_acc,
-        e_qa_out=e_qa_out, win_bits=win_bits, out_round=out_round,
+        bias_fp=bias_fp, mant_bias=mant_bias, w_mant_bias=w_mant_bias,
+        return_acc=return_acc, e_qa_out=e_qa_out, win_bits=win_bits, out_round=out_round,
         win_sink=win_sink, pla=pla, bias_round=bias_round, sat_word=sat_word,
     )
 
@@ -939,9 +950,11 @@ class HWFxpConv2dFn(torch.autograd.Function):
         npe_triton_variant='reuse',
         e_qa_out=None, win_bits=None, out_round='floor',
         in_dil=(1, 1), in_extra=(0, 0),
-        pla=None, bias_round='even', sat_word=None,
+        pla=None, bias_round='even', sat_word=None, w_fmt=None,
     ):
+        w_fmt = fmt if w_fmt is None else w_fmt
         _, mant_bias, _, _ = _int_format_params(fmt)
+        _, w_mant_bias, _, _ = _int_format_params(w_fmt)
         win_sink = {} if e_qa_out is not None else None
         win_kw = dict(
             e_qa_out=None if e_qa_out is None else int(e_qa_out),
@@ -949,6 +962,7 @@ class HWFxpConv2dFn(torch.autograd.Function):
             out_round=str(out_round), win_sink=win_sink, pla=pla,
             bias_round=str(bias_round),
             sat_word=None if sat_word is None else int(sat_word),
+            w_mant_bias=int(w_mant_bias),
         )
         npe = (act_blockify == "xblock" and weight_blockify == "flatten")
         # A caller that taps the integer accumulator sets `want_acc` in the
@@ -959,10 +973,10 @@ class HWFxpConv2dFn(torch.autograd.Function):
         with torch.no_grad():
             if npe:
                 qi_i8, Ea = extract_mxint_xblock(qi_fp, bs, fmt=fmt)
-                qw_i8, Ew = extract_mxint_flatten(qw_fp, bs, fmt=fmt)
+                qw_i8, Ew = extract_mxint_flatten(qw_fp, bs, fmt=w_fmt)
             else:
                 qi_i8, Ea = extract_mxint(qi_fp, bs, axis=1, fmt=fmt)
-                qw_i8, Ew = extract_mxint(qw_fp, bs, axis=1, fmt=fmt)
+                qw_i8, Ew = extract_mxint(qw_fp, bs, axis=1, fmt=w_fmt)
             # Zero-insert after extraction: blocks are formed on the real
             # input by any act blockify, then the ints and exps are dilated.
             qi_i8 = dilate_input(qi_i8, in_dil, in_extra)
@@ -1100,18 +1114,18 @@ class HWFxpConv2dFn(torch.autograd.Function):
         )
         grad_bias = grad_out.sum(dim=(0, 2, 3)) if ctx.has_bias else None
 
-        # forward took 25 args: qi_fp, qw_fp, bias_fp, e_layer_min, bs, bits,
+        # forward took 26 args: qi_fp, qw_fp, bias_fp, e_layer_min, bs, bits,
         # sat_mode, ste_mask, stride, padding, dilation, backend, stats_sink,
         # fmt, act_blockify, weight_blockify, npe_triton_variant,
         # e_qa_out, win_bits, out_round, in_dil, in_extra, pla, bias_round,
-        # sat_word
+        # sat_word, w_fmt
         return (
             grad_qi, grad_qw, grad_bias,
             None, None, None, None, None,
             None, None, None, None, None, None,
             None, None, None,
             None, None, None,
-            None, None, None, None, None,
+            None, None, None, None, None, None,
         )
 
 
@@ -1126,13 +1140,15 @@ def hw_fxp_conv2d(
     e_qa_out=None, win_bits=None, out_round='floor',
     out_exp_bits=OUT_EXP_BITS,
     in_dil=1, in_extra=0,
-    pla=None, bias_round='even', sat_word=None,
+    pla=None, bias_round='even', sat_word=None, w_fmt=None,
 ):
     """Public entry point; see `HWFxpConv2dFn.forward` for semantics.
 
     `stats_sink` is an optional mutable dict; kernel fills in 'sat_count',
     'total', and 'backend' after each forward for logging.
-    `fmt` is the MXINT element format ('int8', 'int10', 'int12', 'int16', ...).
+    `fmt` is the MXINT element format ('int8', 'int10', 'int12', 'int16', ...)
+    of the activations, and of the weights unless `w_fmt` is set (mixed
+    precision: any intN pair, products land on 2^(-mb_a - mb_w)).
     `act_blockify`/`weight_blockify` select NPE blockify: defaults
     'channel'/'channel' (block both along Cin); NPE = 'xblock'/'flatten'
     (activation along W, weight per-filter flattened). `npe_triton_variant`
@@ -1186,6 +1202,7 @@ def hw_fxp_conv2d(
         _pair(in_dil), _pair(in_extra),
         pla, str(bias_round),
         None if sat_word is None else int(sat_word),
+        None if w_fmt is None else str(w_fmt),
     )
 
 
@@ -1194,24 +1211,27 @@ def hw_fxp_conv2d(
 # ------------------------------------------------------------------
 
 def _min_grid_exps(qi_fp, qw_fp, bs, fmt='int8',
-                   act_blockify='channel', weight_blockify='channel'):
-    """Return (min(Ea) - mant_bias, min(Ew) - mant_bias): the activation and
-    weight grids E_qa_in, E_qw of the guide."""
+                   act_blockify='channel', weight_blockify='channel', w_fmt=None):
+    """Return (min(Ea) - mb_a, min(Ew) - mb_w): the activation and
+    weight grids E_qa_in, E_qw of the guide. `w_fmt` None = `fmt`."""
+    w_fmt = fmt if w_fmt is None else w_fmt
     _, mant_bias, _, _ = _int_format_params(fmt)
+    _, w_mant_bias, _, _ = _int_format_params(w_fmt)
     if act_blockify == "xblock":
         _, Ea = extract_mxint_xblock(qi_fp, bs, fmt=fmt)
     else:
         _, Ea = extract_mxint(qi_fp, bs, axis=1, fmt=fmt)
     if weight_blockify == "flatten":
-        _, Ew = extract_mxint_flatten(qw_fp, bs, fmt=fmt)
+        _, Ew = extract_mxint_flatten(qw_fp, bs, fmt=w_fmt)
     else:
-        _, Ew = extract_mxint(qw_fp, bs, axis=1, fmt=fmt)
+        _, Ew = extract_mxint(qw_fp, bs, axis=1, fmt=w_fmt)
     return (int(Ea.amin().item()) - int(mant_bias),
-            int(Ew.amin().item()) - int(mant_bias))
+            int(Ew.amin().item()) - int(w_mant_bias))
 
 
 def _compute_min_shift_exp(qi_fp, qw_fp, bs, fmt='int8',
-                           act_blockify='channel', weight_blockify='channel'):
+                           act_blockify='channel', weight_blockify='channel',
+                           w_fmt=None):
     """Return layer-wide min(Ew + Ea - 2*mantissa_bias) over all block pairs.
 
     Ea and Ew are independent (no shared index), so the joint min is simply
@@ -1219,7 +1239,7 @@ def _compute_min_shift_exp(qi_fp, qw_fp, bs, fmt='int8',
     """
     e_a, e_w = _min_grid_exps(qi_fp, qw_fp, bs, fmt=fmt,
                               act_blockify=act_blockify,
-                              weight_blockify=weight_blockify)
+                              weight_blockify=weight_blockify, w_fmt=w_fmt)
     return e_a + e_w
 
 
@@ -1245,10 +1265,11 @@ class _CalibrationState:
         self.min_nz_ew = None   # same, weights
 
     def update(self, qi_fp, qw_fp, bs, fmt='int8',
-               act_blockify='channel', weight_blockify='channel'):
+               act_blockify='channel', weight_blockify='channel', w_fmt=None):
         e_a, e_w = _min_grid_exps(
             qi_fp, qw_fp, bs, fmt=fmt,
             act_blockify=act_blockify, weight_blockify=weight_blockify,
+            w_fmt=w_fmt,
         )
         self.calls_now += 1
         self.running_min = _running(self.running_min, e_a + e_w, min)
@@ -1413,7 +1434,7 @@ WEIGHT_ANCHOR_HINT = ("weights are offline: anchor the register at the max "
                       "block, xblock_accum.in_exp_anchor 'max', or widen w_exp_bits")
 
 
-def _e_layer_min_floor(st, cfg, fmt, e_base_a, e_base_w):
+def _e_layer_min_floor(st, cfg, fmt, e_base_a, e_base_w, w_fmt=None):
     """Lowest accumulator grid the layer may use, or None for no floor.
 
     - in_exp: no block is below its base, so no product is below
@@ -1422,10 +1443,9 @@ def _e_layer_min_floor(st, cfg, fmt, e_base_a, e_base_w):
       |out| < 2^(floor(log2 max|out|) + 1) must fit a signed `bits` word
       with h spare bits: e >= top - (bits - 1) + h.
     """
-    _, mant_bias, _, _ = _int_format_params(fmt)
     floors = []
     if in_exp_on(cfg) and e_base_a is not None and e_base_w is not None:
-        floors.append(int(e_base_a) + int(e_base_w) - 2 * mant_bias)
+        floors.append(int(e_base_a) + int(e_base_w) - two_bias_of(fmt, w_fmt))
     h = cfg.get("acc_headroom_bits")
     ea, ew = floor_log2(st.in_absmax or 0), floor_log2(st.w_absmax or 0)
     if h is not None and ea is not None and ew is not None:
@@ -1559,7 +1579,9 @@ def calibrate_hw_grids(model, data_iter, num_batches=8, forward_fn=None,
         margin = (int(cfg.get("out_margin_bits", 0)) if margin_bits is None
                   else int(margin_bits))
         fmt = m.mx_specs['a_elem_format']
+        w_fmt = m.mx_specs['w_elem_format']
         _, mant_bias, _, _ = _int_format_params(fmt)
+        _, w_mant_bias, _, _ = _int_format_params(w_fmt)
         span = span_w = None
         min_anchor = cfg.get("in_exp_anchor", "max") == "min"
         w_single = cfg.get("w_exp_bits") is not None
@@ -1578,7 +1600,7 @@ def calibrate_hw_grids(model, data_iter, num_batches=8, forward_fn=None,
             e_base_w = st.min_nz_ew if min_anchor else floor_log2(st.w_absmax) - span_w
         if force or m.e_layer_min is None:
             floor = _e_layer_min_floor(st, cfg, fmt, m.e_base_a if span is not None
-                                       else None, e_base_w)
+                                       else None, e_base_w, w_fmt)
             e_min = st.running_min if floor is None else max(st.running_min, floor)
             _set_grid(m, "e_layer_min", e_min, "calib")
         if force or m.e_qa_out is None:
@@ -1586,7 +1608,7 @@ def calibrate_hw_grids(model, data_iter, num_batches=8, forward_fn=None,
             _set_grid(m, "e_qa_out", m.e_layer_min if e_out is None else e_out,
                       "calib")
         if cfg.get("static_shift_bits") is not None:
-            check_static_shift(m.e_qa_out, cfg["static_shift_bits"], fmt, name)
+            check_static_shift(m.e_qa_out, cfg["static_shift_bits"], fmt, name, w_fmt)
         raise_contract = cfg.get("overflow") == "raise"
         if (span is not None and min_anchor and (raise_contract or w_single)
                 and st.in_absmax):
@@ -1612,7 +1634,7 @@ def calibrate_hw_grids(model, data_iter, num_batches=8, forward_fn=None,
         # Exponent codes each operand spans (a 4b register holds 16).
         ea_max, ew_max = floor_log2(st.in_absmax), floor_log2(st.w_absmax)
         a_codes = None if ea_max is None else ea_max - (st.min_e_qa_in + mant_bias) + 1
-        w_codes = None if ew_max is None else ew_max - (st.min_e_qw + mant_bias) + 1
+        w_codes = None if ew_max is None else ew_max - (st.min_e_qw + w_mant_bias) + 1
         result[name] = dict(
             e_layer_min=int(m.e_layer_min), e_qa_out=m.e_qa_out,
             shift_out=m.e_qa_out - int(m.e_layer_min),
@@ -1678,7 +1700,8 @@ def export_hw_grids(model):
         xcfg = _get_xblock_cfg(m)
         if xcfg.get("static_shift_bits") is not None:
             entry["static_shift"] = check_static_shift(
-                m.e_qa_out, xcfg["static_shift_bits"], m.mx_specs['a_elem_format'], name)
+                m.e_qa_out, xcfg["static_shift_bits"], m.mx_specs['a_elem_format'], name,
+                m.mx_specs['w_elem_format'])
         if xcfg.get("in_mode", "mx") == "int":
             if m.in_scale is None:
                 missing.append(name)

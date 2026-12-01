@@ -545,14 +545,16 @@ def test_mxconv2dhw_int8_parity_old_vs_new_path():
     assert torch.allclose(y_hw, y_ref, atol=1e-4, rtol=1e-4)
 
 
-def test_mxconv2dhw_rejects_mixed_a_w_format():
+def test_mxconv2dhw_rejects_non_int_w_format():
+    """Mixed intN a/w is supported (tests/test_hw_mixed_fmt.py); a non-int
+    format on either side is not."""
     sp = _specs()
     sp["a_elem_format"] = "int8"
-    sp["w_elem_format"] = "int12"
+    sp["w_elem_format"] = "fp8_e4m3"
     hw = MXConv2dHW(32, 8, 3, padding=1, bias=False, mx_specs=sp)
     _hw_attrs(hw, bits=48, e_layer_min=-12)
     hw.e_layer_min = -12
-    with pytest.raises(RuntimeError, match="a_elem_format == w_elem_format"):
+    with pytest.raises(RuntimeError, match="MXINT format"):
         hw(torch.randn(1, 32, 6, 6))
 
 

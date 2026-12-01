@@ -1491,14 +1491,15 @@ class MXQuantizer:
             layer._grid_src["in_scale"] = "config"
         if "static_shift" in entry:
             fmt = layer.mx_specs['a_elem_format']
-            want = static_shift_of(entry["e_qa_out"], fmt)
+            w_fmt = layer.mx_specs['w_elem_format']
+            want = static_shift_of(entry["e_qa_out"], fmt, w_fmt)
             if entry["static_shift"] != want:
                 raise ValueError(
                     f"hw_grids[{name!r}]: static_shift={entry['static_shift']} but "
                     f"-(e_qa_out + 2*mant_bias) = {want}")
             if xcfg.get("static_shift_bits") is not None:
                 check_static_shift(entry["e_qa_out"], xcfg["static_shift_bits"],
-                                   fmt, f"hw_grids[{name!r}]")
+                                   fmt, f"hw_grids[{name!r}]", w_fmt)
         if "w_pc_frac" in entry:
             if _get_xblock_cfg(layer).get("w_quant", "mx") != "int_pc":
                 raise ValueError(

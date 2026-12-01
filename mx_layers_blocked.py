@@ -248,8 +248,9 @@ class MXConv2dHW(MXConv2d):
       - `e_layer_min` must be populated before inference. Run
         `mx_fixed_point_hw.calibrate_e_layer_min(model, loader)` once, then
         freeze. Alternatively, set via `xblock_accum.e_layer_min` in config.
-      - `a_elem_format` / `w_elem_format` must be 'int8' (the HW pipeline is
-        integer-only).
+      - `a_elem_format` / `w_elem_format` must be MXINT (int2..int16; the HW
+        pipeline is integer-only). They may differ (mixed precision, e.g.
+        int4 acts x int8 weights): products land on 2^(Ea - mb_a + Ew - mb_w).
       - `xblock_accum.out_window` ('off' | 'infer' | 'always') applies the
         static output window at `e_qa_out` ('infer' = eval mode only). Needs
         `e_qa_out`: run `mx_fixed_point_hw.calibrate_hw_grids(model, loader)`.
@@ -565,16 +566,11 @@ class MXConv2dHW(MXConv2d):
         B, C, H, W = x.shape
         a_fmt = sp['a_elem_format']
         w_fmt = sp['w_elem_format']
-        if a_fmt != w_fmt:
-            raise RuntimeError(
-                f"MXConv2dHW requires a_elem_format == w_elem_format "
-                f"(got a={a_fmt!r}, w={w_fmt!r})."
-            )
-        if not (isinstance(a_fmt, str) and a_fmt.startswith('int')):
+        if not all(isinstance(f, str) and f.startswith('int') for f in (a_fmt, w_fmt)):
             raise RuntimeError(
                 f"MXConv2dHW models integer HW; set a_elem_format and "
                 f"w_elem_format to an MXINT format (int8, int10, int12, "
-                f"int16, ...). Got {a_fmt!r}."
+                f"int16, ...; a and w may differ). Got a={a_fmt!r}, w={w_fmt!r}."
             )
 
         cfg_early = _get_xblock_cfg(self)
@@ -676,7 +672,8 @@ class MXConv2dHW(MXConv2d):
         cal = getattr(self, '_calibration_state', None)
         if cal is not None:
             cal.update(qi, qw, bs, fmt=a_fmt,
-                       act_blockify=act_blockify, weight_blockify=weight_blockify)
+                       act_blockify=act_blockify, weight_blockify=weight_blockify,
+                       w_fmt=w_fmt)
             out = self._fp32_blocked_forward(qi, qw if qw_eff is None else qw_eff, bf_bias)
             # With PLA the window sees the activated output.
             cal.update_out(self._pla_float(out) if self.pla_on() else out)
@@ -778,7 +775,8 @@ class MXConv2dHW(MXConv2d):
             )
         e_qa_out = int(self.e_qa_out) if apply_win else None
         if apply_win and cfg.get('static_shift_bits') is not None:
-            check_static_shift(e_qa_out, cfg['static_shift_bits'], a_fmt, f"MXConv2dHW {name}")
+            check_static_shift(e_qa_out, cfg['static_shift_bits'], a_fmt, f"MXConv2dHW {name}",
+                               w_fmt)
         apply_pla = (self.pla_on() and cfg.get('pla') == 'infer'
                      and not self.training)
         if apply_pla and not apply_win:
@@ -842,6 +840,7 @@ class MXConv2dHW(MXConv2d):
                 backend=cfg['backend'],
                 stats_sink=stats,
                 fmt=a_fmt,
+                w_fmt=w_fmt,
                 act_blockify=act_blockify,
                 weight_blockify=weight_blockify,
                 npe_triton_variant=cfg.get('npe_triton_variant', 'reuse'),

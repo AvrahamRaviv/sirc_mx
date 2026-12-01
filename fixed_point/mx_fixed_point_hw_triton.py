@@ -418,7 +418,7 @@ def _hw_fxp_conv2d_triton(
     e_layer_min, stride, padding, dilation,
     bs, bits, sat_mode,
     bias_fp=None,
-    mant_bias=6,
+    mant_bias=6, w_mant_bias=None,
     e_qa_out=None, win_bits=None, out_round="floor", win_sink=None,
     pla=None, bias_round="even", sat_word=None,
 ):
@@ -442,7 +442,7 @@ def _hw_fxp_conv2d_triton(
 
     lo = -(1 << (bits - 1))
     hi = (1 << (bits - 1)) - 1
-    two_bias = 2 * int(mant_bias)
+    two_bias = int(mant_bias) + int(mant_bias if w_mant_bias is None else w_mant_bias)
     inv_scale_ref = float(2.0 ** int(e_layer_min))
     sat_per_product = 1 if sat_mode == "per_product" else 0
 
@@ -530,7 +530,7 @@ def _hw_fxp_conv2d_triton_npe(
     e_layer_min, stride, padding, dilation,
     bits, sat_mode,
     bias_fp=None,
-    mant_bias=6,
+    mant_bias=6, w_mant_bias=None,
     BS=32,
     e_qa_out=None, win_bits=None, out_round="floor", win_sink=None,
     pla=None, bias_round="even", sat_word=None,
@@ -562,7 +562,7 @@ def _hw_fxp_conv2d_triton_npe(
 
     lo = -(1 << (bits - 1))
     hi = (1 << (bits - 1)) - 1
-    two_bias = 2 * int(mant_bias)
+    two_bias = int(mant_bias) + int(mant_bias if w_mant_bias is None else w_mant_bias)
     inv_scale_ref = float(2.0 ** int(e_layer_min))
 
     bias_int, has_bias, e_win, pla_args, pla_flags = \
