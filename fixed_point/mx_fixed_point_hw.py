@@ -1373,10 +1373,45 @@ def _signed_bits(v):
     return 1 + v.bit_length() if v else 1
 
 
+def acc_bits_formula(m):
+    """The accumulator budget of one MXConv2dHW from its config and shape:
+    1 + m_a + m_w + span_a + span_w + ceil(log2 N), m the mantissa magnitude
+    bits (int8: 7), span the block-exponent codes a register lets an operand
+    spread over (4b register: 15; in_mode 'int' input and int_pc weights: 0),
+    N the most nonzero taps of one filter (a grouped convT's block-diagonal
+    weight counts its own group only). int_pc's per-channel exponent spread is
+    left out on purpose and returned as `w_k_spread`: the PCU could take it.
+    `formula` is None when an operand has no register (unbounded)."""
+    from mx_layers_blocked import _get_xblock_cfg
+    import math
+    cfg = _get_xblock_cfg(m)
+    a_fmt, w_fmt = m.mx_specs["a_elem_format"], m.mx_specs["w_elem_format"]
+    m_a = _int_format_params(a_fmt)[0] - 1
+    m_w = _int_format_params(w_fmt)[0] - 1
+    reg = in_exp_on(cfg)
+    span_a = (0 if cfg.get("in_mode", "mx") == "int"
+              else (1 << int(cfg["in_exp_bits"])) - 1 if reg else None)
+    w_pc = cfg.get("w_quant", "mx") == "int_pc"
+    span_w = 0 if w_pc else ((1 << int(weight_exp_bits(cfg))) - 1 if reg else None)
+    w = m._hw_weight().detach()
+    n = int((w.reshape(w.shape[0], -1) != 0).sum(1).max())
+    k_spread = None
+    if w_pc:
+        _, _, k = m.w_pc_params()
+        k_spread = int(k.max() - k.min())
+    formula = (None if span_a is None or span_w is None
+               else 1 + m_a + m_w + span_a + span_w + math.ceil(math.log2(max(n, 1))))
+    return dict(formula=formula, n=n, m_a=m_a, m_w=m_w, span_a=span_a, span_w=span_w,
+                w_k_spread=k_spread)
+
+
 def report_acc_bits(model):
     """Per layer: signed accumulator bits used by the final word (`final`) and
     the bound any partial sum stays within (`bound`), against `bits`.
-    Returns {name: dict(final, bound, bits, spare)}."""
+    `formula` is the budget of `acc_bits_formula`, `excess` = bound - formula
+    (> 0: the layer uses more than its operands need; int_pc's per-channel
+    exponent spread `kspr` is one known cause).
+    Returns {name: dict(final, bound, bits, spare, formula, excess, ...)}."""
     from mx_layers_blocked import MXConv2dHW, _get_xblock_cfg
     res = {}
     for m in model.modules():
@@ -1387,13 +1422,19 @@ def report_acc_bits(model):
         life = m._acc_bits_life
         fin, bnd = _signed_bits(life["final"]), _signed_bits(life["bound"])
         calls = int(life["calls"])
+        fx = acc_bits_formula(m)
         res[name] = dict(final=fin, bound=bnd, bits=bits, spare=bits - bnd, calls=calls,
                          paths=dict(life["paths"]), training=bool(m.training),
-                         e_layer_min=None if m.e_layer_min is None else int(m.e_layer_min))
+                         e_layer_min=None if m.e_layer_min is None else int(m.e_layer_min),
+                         **fx, excess=None if fx["formula"] is None else bnd - fx["formula"])
     print(f"[MXConv2dHW] accumulator bits used ({len(res)} layers, worst first):")
     for name, r in sorted(res.items(), key=lambda kv: kv[1]["spare"]):
+        f = "  -" if r["formula"] is None else f"{r['formula']:3d}"
+        x = "  -" if r["excess"] is None else f"{r['excess']:+3d}"
+        ks = "-" if r["w_k_spread"] is None else r["w_k_spread"]
         print(f"  final={r['final']:2d}  bound={r['bound']:2d}  of {r['bits']}  "
-              f"spare={r['spare']:3d}  e_min={r['e_layer_min']}  calls={r['calls']}  {name}")
+              f"spare={r['spare']:3d}  formula={f}  excess={x}  kspr={ks}  N={r['n']}  "
+              f"e_min={r['e_layer_min']}  calls={r['calls']}  {name}")
     paths = {}
     for r in res.values():
         for k, v in r["paths"].items():

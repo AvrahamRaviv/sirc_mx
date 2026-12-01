@@ -186,3 +186,21 @@ def test_w_pc_exp_span_cuts_accumulator_bits():
     assert bits[8] < 40, bits
     rel = ((out[8] - out[None]).norm() / out[None].norm()).item()
     assert rel < 0.01, rel
+
+
+def test_acc_bits_formula():
+    """1 + m_a + m_w + 15 + ceil(log2 N) for int8 MX acts x int_pc weights;
+    int4 acts drop 4; the bound stays within formula + kspr + 2 (MX
+    re-extraction of the int weights)."""
+    import math
+    from fixed_point.mx_fixed_point_hw import acc_bits_formula, report_acc_bits, track_acc_bits
+    for a, want_m in (("int8", 7), ("int4", 3)):
+        model = _model(a, "int8", w_quant="int_pc")
+        fx = acc_bits_formula(model.op)
+        n = T.CIN * 9
+        assert fx["n"] == n and fx["m_a"] == want_m and fx["m_w"] == 7
+        assert fx["formula"] == 1 + want_m + 7 + 15 + math.ceil(math.log2(n))
+        track_acc_bits(model)
+        T._run(model, T._data(1, seed=9)[0])
+        (r,) = report_acc_bits(model).values()
+        assert r["excess"] <= r["w_k_spread"] + 2, r
