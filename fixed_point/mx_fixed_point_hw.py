@@ -1333,6 +1333,43 @@ def report_hw_stats(model, reset=False):
     return rows
 
 
+def track_acc_bits(model, on=True):
+    """Start (reset) or stop per-layer accumulator usage tracking on every
+    MXConv2dHW. Run inference, then `report_acc_bits(model)`. Costs two
+    extra float convs per layer call; eval (HW) path only."""
+    from mx_layers_blocked import MXConv2dHW
+    for m in model.modules():
+        if isinstance(m, MXConv2dHW):
+            m._acc_bits_life = [0.0, 0.0] if on else None
+
+
+def _signed_bits(v):
+    """Bits of a signed word holding +-v (v in LSBs, integer-valued)."""
+    v = int(round(v))
+    return 1 + v.bit_length() if v else 1
+
+
+def report_acc_bits(model):
+    """Per layer: signed accumulator bits used by the final word (`final`) and
+    the bound any partial sum stays within (`bound`), against `bits`.
+    Returns {name: dict(final, bound, bits, spare)}."""
+    from mx_layers_blocked import MXConv2dHW, _get_xblock_cfg
+    res = {}
+    for m in model.modules():
+        if not isinstance(m, MXConv2dHW) or m._acc_bits_life is None:
+            continue
+        name = m._mx_layer_name or f"conv-{id(m):x}"
+        bits = int(_get_xblock_cfg(m).get("bits", 48))
+        fin, bnd = (_signed_bits(v) for v in m._acc_bits_life)
+        res[name] = dict(final=fin, bound=bnd, bits=bits, spare=bits - bnd,
+                         e_layer_min=None if m.e_layer_min is None else int(m.e_layer_min))
+    print(f"[MXConv2dHW] accumulator bits used ({len(res)} layers, worst first):")
+    for name, r in sorted(res.items(), key=lambda kv: kv[1]["spare"]):
+        print(f"  final={r['final']:2d}  bound={r['bound']:2d}  of {r['bits']}  "
+              f"spare={r['spare']:3d}  e_min={r['e_layer_min']}  {name}")
+    return res
+
+
 def _feed(model, batch, forward_fn):
     """Same dispatch as collect_stats / MXQuantizer: tuple -> m(b[0]),
     dict -> m(**b), tensor -> m(b)."""

@@ -90,3 +90,24 @@ def test_layer_act_bits_sweep(wq):
         errs[a] = ((out - ref).norm() / ref.norm()).item()
     assert errs["int4"] > errs["int5"] > errs["int6"] > errs["int8"], errs
     assert errs["int8"] < 0.02 and errs["int4"] < 0.25, errs
+
+
+@pytest.mark.parametrize("prelu", [False, True])
+@pytest.mark.parametrize("wq", [{}, {"w_quant": "int_pc"}])
+def test_acc_bits_match_the_kernel_word(wq, prelu):
+    """report_acc_bits' final word equals the python kernel's int64
+    accumulator max; the bound is >= it."""
+    from fixed_point.mx_fixed_point_hw import report_acc_bits, track_acc_bits, _signed_bits
+    model = T._model(net=T._Net(prelu=prelu), **wq)
+    hw = T._hw(model)
+    track_acc_bits(model)
+    worst = 0
+    for x in T._data(3, seed=4):
+        T._run(model, x)
+        worst = max(worst, int(hw._last_acc.abs().max()))
+    r = report_acc_bits(model)
+    (row,) = r.values()
+    assert row["final"] == _signed_bits(worst), (row, worst)
+    assert row["bound"] >= row["final"] and row["spare"] == 48 - row["bound"]
+    track_acc_bits(model, on=False)
+    assert hw._acc_bits_life is None

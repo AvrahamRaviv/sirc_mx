@@ -366,6 +366,9 @@ class MXConv2dHW(MXConv2d):
         # (python backend only) of the last call. With the output window on,
         # also the int64 window word O (any backend) + its saturation map.
         self._tap_acc = False
+        # track_acc_bits(model): lifetime max |final acc word| and max of the
+        # |partial sum| bound, both in accumulator LSBs (None = off).
+        self._acc_bits_life = None
         self._last_qi = None
         self._last_qw = None
         self._last_acc = None
@@ -819,6 +822,8 @@ class MXConv2dHW(MXConv2d):
             pcu = self._w_pc_pcu(int(e_min))
         elif w_free:
             gain_after = True
+        if self._acc_bits_life is not None and not fast:
+            self._track_acc_bits(qi, qw, None if gain_after else bf_bias, int(e_min))
         if fast:
             out, sat_count, total = self._fast_train_forward(
                 qi, qw if qw_eff is None else qw_eff, bf_bias, int(e_min), cfg, e_qa_out, win_bits, sat_word)
@@ -993,6 +998,21 @@ class MXConv2dHW(MXConv2d):
         else:
             out = self._geometry_conv(qi, qw, bf_bias)
         return quantize_elemwise_op(out, mx_specs=sp, round=sp['round_output'])
+
+    @torch.no_grad()
+    def _track_acc_bits(self, qi, qw, bias, e_min):
+        """Update `_acc_bits_life` [final, bound] in LSBs of 2^e_min: the
+        final word |sum + bias| and |bias| + sum|products|, which no partial
+        sum of any order exceeds. Float conv of the kernel operands: exact
+        to fp32 rounding, plenty for a bit count."""
+        lsb = 2.0 ** -int(e_min)
+        b = None if bias is None else bias.detach().float()
+        fin = self._float_conv(qi.detach(), qw.detach(), b, dense=True)
+        bnd = self._float_conv(qi.detach().abs(), qw.detach().abs(),
+                               None if b is None else b.abs(), dense=True)
+        f0, b0 = self._acc_bits_life
+        self._acc_bits_life = [max(f0, float(fin.abs().amax()) * lsb),
+                               max(b0, float(bnd.amax()) * lsb)]
 
     def _float_conv(self, qi, qw, bias, dense=False):
         """`_geometry_conv` in fp32 with autocast off: under AMP, or on a
