@@ -1340,7 +1340,7 @@ def track_acc_bits(model, on=True):
     from mx_layers_blocked import MXConv2dHW
     for m in model.modules():
         if isinstance(m, MXConv2dHW):
-            m._acc_bits_life = [0.0, 0.0] if on else None
+            m._acc_bits_life = [0.0, 0.0, 0] if on else None
 
 
 def _signed_bits(v):
@@ -1360,13 +1360,18 @@ def report_acc_bits(model):
             continue
         name = m._mx_layer_name or f"conv-{id(m):x}"
         bits = int(_get_xblock_cfg(m).get("bits", 48))
-        fin, bnd = (_signed_bits(v) for v in m._acc_bits_life)
-        res[name] = dict(final=fin, bound=bnd, bits=bits, spare=bits - bnd,
+        fin, bnd = (_signed_bits(v) for v in m._acc_bits_life[:2])
+        calls = int(m._acc_bits_life[2])
+        res[name] = dict(final=fin, bound=bnd, bits=bits, spare=bits - bnd, calls=calls,
                          e_layer_min=None if m.e_layer_min is None else int(m.e_layer_min))
     print(f"[MXConv2dHW] accumulator bits used ({len(res)} layers, worst first):")
     for name, r in sorted(res.items(), key=lambda kv: kv[1]["spare"]):
         print(f"  final={r['final']:2d}  bound={r['bound']:2d}  of {r['bits']}  "
-              f"spare={r['spare']:3d}  e_min={r['e_layer_min']}  {name}")
+              f"spare={r['spare']:3d}  e_min={r['e_layer_min']}  calls={r['calls']}  {name}")
+    if any(r["calls"] == 0 for r in res.values()):
+        print("  calls=0: no HW-path forward reached the tracked module. Track "
+              "and report on the model you run (unwrapped, after quant and grid "
+              "load), in eval mode.")
     return res
 
 

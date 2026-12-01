@@ -1001,7 +1001,7 @@ class MXConv2dHW(MXConv2d):
 
     @torch.no_grad()
     def _track_acc_bits(self, qi, qw, bias, e_min):
-        """Update `_acc_bits_life` [final, bound] in LSBs of 2^e_min: the
+        """Update `_acc_bits_life` [final, bound, calls], final/bound in LSBs of 2^e_min: the
         final word |sum + bias| and |bias| + sum|products|, which no partial
         sum of any order exceeds. Float conv of the kernel operands: exact
         to fp32 rounding, plenty for a bit count."""
@@ -1010,9 +1010,12 @@ class MXConv2dHW(MXConv2d):
         fin = self._float_conv(qi.detach(), qw.detach(), b, dense=True)
         bnd = self._float_conv(qi.detach().abs(), qw.detach().abs(),
                                None if b is None else b.abs(), dense=True)
-        f0, b0 = self._acc_bits_life
-        self._acc_bits_life = [max(f0, float(fin.abs().amax()) * lsb),
-                               max(b0, float(bnd.amax()) * lsb)]
+        # In place: DataParallel replicas share this list (shallow __dict__
+        # copy), so a reassignment on a replica would be lost.
+        life = self._acc_bits_life
+        life[0] = max(life[0], float(fin.abs().amax()) * lsb)
+        life[1] = max(life[1], float(bnd.amax()) * lsb)
+        life[2] += 1
 
     def _float_conv(self, qi, qw, bias, dense=False):
         """`_geometry_conv` in fp32 with autocast off: under AMP, or on a

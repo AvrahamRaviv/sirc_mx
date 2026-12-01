@@ -111,3 +111,18 @@ def test_acc_bits_match_the_kernel_word(wq, prelu):
     assert row["bound"] >= row["final"] and row["spare"] == 48 - row["bound"]
     track_acc_bits(model, on=False)
     assert hw._acc_bits_life is None
+
+
+def test_acc_bits_survive_replicas():
+    """DataParallel-style replica (shallow __dict__ copy) updates the original."""
+    import copy
+    from fixed_point.mx_fixed_point_hw import report_acc_bits, track_acc_bits
+    model = T._model()
+    track_acc_bits(model)
+    rep = copy.copy(model.op)            # replica shares __dict__ values
+    rep.__dict__ = model.op.__dict__.copy()
+    model.eval(); rep.eval()
+    with torch.no_grad():
+        rep(T._data(1)[0])
+    (row,) = report_acc_bits(model).values()
+    assert row["calls"] == 1 and row["final"] > 1
