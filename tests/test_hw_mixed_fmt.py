@@ -142,3 +142,47 @@ def test_acc_bits_paths():
     (row,) = report_acc_bits(model).values()
     assert row["paths"] == {"forward": 2, "train_fast": 1, "hw": 1}, row
     assert row["calls"] == 2 and row["final"] > 1
+
+
+# --- w_pc_exp_span: dead filters ---------------------------------------------
+
+@pytest.mark.parametrize("scale", ["free", "pot"])
+def test_w_pc_exp_span_caps_dead_filters(scale):
+    from fixed_point.mx_fixed_point_hw import w_pc_params, w_pc_quant
+    g = torch.Generator().manual_seed(0)
+    w = torch.randn(8, 16, 3, 3, generator=g) * 0.1
+    w[3] = 4.9e-39                       # dead filter (float32 denormal)
+    w[5] = 0.0                           # all-zero filter
+    _, _, k0 = w_pc_params(w, scale=scale)
+    assert int(k0.max() - k0.min()) > 100
+    frac, M, k = w_pc_params(w, scale=scale, exp_span=8)
+    assert int(k.max() - k.min()) <= 8
+    qk, gain = w_pc_quant(w, frac, M, k)
+    assert qk[3].abs().max() == 0 and qk[5].abs().max() == 0
+    # live filters unchanged
+    f0, M0, _ = w_pc_params(w, scale=scale)
+    live = [0, 1, 2, 4, 6, 7]
+    assert torch.equal(M[live], M0[live]) and torch.equal(k[live], k0[live])
+
+
+def test_w_pc_exp_span_cuts_accumulator_bits():
+    """A dead filter drags e_layer_min ~120 bits down, so the headroom floor
+    binds and the word runs at the top of its 48 bits (DOF convs.2.x); the
+    span cap puts the layer back on the live filters' grid, output unchanged."""
+    from fixed_point.mx_fixed_point_hw import report_acc_bits, track_acc_bits
+    out, bits = {}, {}
+    for span in (None, 8):
+        net = T._Net()
+        with torch.no_grad():
+            net.op.weight[2] = 4.9e-39
+        model = T._model(net=net, w_quant="int_pc", acc_headroom_bits=2,
+                         **({} if span is None else {"w_pc_exp_span": span}))
+        track_acc_bits(model)
+        x = T._data(1, seed=9)[0]
+        out[span] = T._run(model, x)
+        (row,) = report_acc_bits(model).values()
+        bits[span] = row["bound"]
+    assert bits[None] >= 46, bits        # the headroom floor binds at the top of 48
+    assert bits[8] < 40, bits
+    rel = ((out[8] - out[None]).norm() / out[None].norm()).item()
+    assert rel < 0.01, rel

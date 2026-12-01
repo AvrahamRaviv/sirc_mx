@@ -208,6 +208,11 @@ XBLOCK_ACCUM_DEFAULTS = {
                                   # ratio minimizing the weight MSE)
     "w_pc_mult_bits": 8,          # signed width of the PCU multiplier (with PLA:
                                   # the composite slope * M_o)
+    "w_pc_exp_span": None,        # int S: cap the per-channel exponents to
+                                  # [k_max - S, k_max]. A filter far below the
+                                  # largest (dead, ~1e-38) gets coarse codes (0)
+                                  # instead of its own tiny grid, which would
+                                  # drag e_layer_min down by ~120 bits.
     # ConvTranspose2d under hw_fixed_point: 'plain' keeps plain MXConvTranspose2d,
     # 'hw' builds MXConvTranspose2dHW (zero-insert conv on the MXConv2dHW path).
     # Grouped convT stays plain either way.
@@ -424,6 +429,11 @@ def normalize_xblock_accum(value):
         if isinstance(wmb, bool) or not isinstance(wmb, int) or not 3 <= wmb <= 16:
             raise ValueError(f"xblock_accum.w_pc_mult_bits must be int in [3, 16], "
                              f"got {wmb!r}")
+        span = cfg["w_pc_exp_span"]
+        if span is not None and (isinstance(span, bool) or not isinstance(span, int)
+                                 or span < 0):
+            raise ValueError(f"xblock_accum.w_pc_exp_span must be None or an int >= 0, "
+                             f"got {span!r}")
         if cfg["w_quant"] == "int_pc":
             if web is not None:
                 raise ValueError("xblock_accum.w_exp_bits is the MX weight register; "

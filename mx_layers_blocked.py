@@ -425,21 +425,28 @@ class MXConv2dHW(MXConv2d):
                 raise ValueError(
                     f"hw_grids[{self._mx_layer_name!r}]: {len(mult)} w_pc "
                     f"multipliers for {self.out_channels} channels")
-            return (int(frac), torch.tensor(mult, dtype=torch.int64),
-                    torch.tensor(exp, dtype=torch.int64))
+            exp = torch.tensor(exp, dtype=torch.int64)
+            span = _get_xblock_cfg(self).get("w_pc_exp_span")
+            if span is not None and int(exp.max() - exp.min()) > int(span):
+                raise ValueError(
+                    f"hw_grids[{self._mx_layer_name!r}]: w_pc_exp spans "
+                    f"{int(exp.max() - exp.min())} > w_pc_exp_span {span}; "
+                    f"regenerate the grids")
+            return (int(frac), torch.tensor(mult, dtype=torch.int64), exp)
         cfg = _get_xblock_cfg(self)
         slope = (max(1.0, float(self.pla_alpha().abs().max()))
                  if self.pla_on() and self.w_pc_free() else 1.0)
         key = (self.weight.data_ptr(), self.weight._version, self.in_scale, slope,
                cfg.get("w_pc_scale", "free"), cfg.get("w_pc_calib", "max"),
-               int(cfg.get("w_pc_mult_bits", 8)))
+               int(cfg.get("w_pc_mult_bits", 8)), cfg.get("w_pc_exp_span"))
         if self._w_pc_cache is not None and self._w_pc_cache[0] == key:
             return self._w_pc_cache[1]
         if weight is None:
             weight = self._hw_weight() * self._in_weight_scale()
         params = w_pc_params(weight, self.mx_specs['w_elem_format'],
                              cfg.get("w_pc_scale", "free"), cfg.get("w_pc_calib", "max"),
-                             int(cfg.get("w_pc_mult_bits", 8)), slope)
+                             int(cfg.get("w_pc_mult_bits", 8)), slope,
+                             cfg.get("w_pc_exp_span"))
         self._w_pc_cache = (key, params)
         return params
 

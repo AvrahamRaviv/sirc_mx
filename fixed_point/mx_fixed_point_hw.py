@@ -584,7 +584,8 @@ def w_pc_scale_ideal(w, fmt="int8", calib="max"):
     return best_s
 
 
-def w_pc_params(w, fmt="int8", scale="free", calib="max", mult_bits=8, slope_max=1.0):
+def w_pc_params(w, fmt="int8", scale="free", calib="max", mult_bits=8, slope_max=1.0,
+                exp_span=None):
     """(frac, mult, exp) of per-channel int weights: the scale of filter o is
     s_o = mult_o * 2^(exp_o - frac), int64 [O] tensors on the CPU.
 
@@ -594,7 +595,12 @@ def w_pc_params(w, fmt="int8", scale="free", calib="max", mult_bits=8, slope_max
     frac = mult_bits - 2 - ceil(log2(slope_max)) (`slope_max` the largest
     |slope| of a PLA fold that multiplies it; a 2^(frac+1) carry bumps exp).
     ceil keeps s_o >= the ideal one, so no code clips. All-zero filter: exp
-    0, mult 2^frac (gain 1)."""
+    0, mult 2^frac (gain 1).
+
+    `exp_span` S (None = off): exponents are capped to [k_max - S, k_max]. A
+    capped filter (and an all-zero one) gets exp k_max - S and mult 2^frac
+    (gain 1, a pure power of 2): its scale is above its ideal one, so its codes
+    are coarser (a dead ~1e-38 filter quantizes to 0), none clips."""
     s = w_pc_scale_ideal(w, fmt, calib).cpu()
     nz = s > 0
     m, e = torch.frexp(torch.where(nz, s, torch.ones_like(s)))   # s = m 2^e, m in [0.5, 1)
@@ -602,7 +608,10 @@ def w_pc_params(w, fmt="int8", scale="free", calib="max", mult_bits=8, slope_max
     if scale == "pot":
         k = torch.where(m == 0.5, e - 1, e)                       # ceil(log2 s)
         k = torch.where(nz, k, torch.zeros_like(k))
-        return 0, torch.ones_like(k), k
+        M = torch.ones_like(k)
+        if exp_span is not None:
+            _, M, k = _w_pc_cap(nz, M, k, 1, exp_span)
+        return 0, M, k
     if scale != "free":
         raise ValueError(f"w_pc_scale must be 'free' or 'pot', got {scale!r}")
     import math
@@ -618,7 +627,21 @@ def w_pc_params(w, fmt="int8", scale="free", calib="max", mult_bits=8, slope_max
     k = torch.where(carry, k + 1, k)
     M = torch.where(nz, M, torch.full_like(M, 1 << frac))
     k = torch.where(nz, k, torch.zeros_like(k))
+    if exp_span is not None:
+        _, M, k = _w_pc_cap(nz, M, k, 1 << frac, exp_span)
     return frac, M, k
+
+
+def _w_pc_cap(nz, M, k, one, span):
+    """Cap exponents below k_max - span (and all-zero filters) to that floor
+    with mult `one` (gain 1): the scale only grows, so no code clips."""
+    if not bool(nz.any()):
+        return None, M, k
+    lo = int(k[nz].max()) - int(span)
+    low = (~nz) | (k < lo)
+    M = torch.where(low, torch.full_like(M, one), M)
+    k = torch.where(low, torch.full_like(k, lo), k)
+    return None, M, k
 
 
 def w_pc_quant(w, frac, mult, exp, fmt="int8", round="nearest"):
