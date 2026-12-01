@@ -94,6 +94,7 @@ EXPECTED = {
     "se4_warp_convT_hw_wpc": ("se4_warp_convT_hw", True, True, True, True),
     "se4_warp_convT_hw_wpc_dw": ("se4_warp_convT_hw_wpc", True, True, True, True),
     "se4_warp_convT_hw_wpc_dw_a4": ("se4_warp_convT_hw_wpc_dw", True, True, True, True),
+    "se4_warp_convT_hw_wpc_dw_a4conv": ("se4_warp_convT_hw_wpc_dw", True, True, True, True),
 }
 # SE=1 weights (owner 2026-11-25, README.md): the parent plus w_exp_bits 1 and
 # in_exp_anchor 'max' in the global block and the input_layer group.
@@ -104,18 +105,39 @@ SE1W_BLOCKS = (("mx_specs",), ("groups", "input_layer"))
 # Per-channel int8 weights (owner 2026-11-30, README.md): the parent plus
 # w_quant 'int_pc' (free scale, max calib) and in_exp_anchor 'max' in the
 # global block and the input_layer group.
-WPC = {"se4_warp_convT_hw_wpc", "se4_warp_convT_hw_wpc_dw", "se4_warp_convT_hw_wpc_dw_a4"}
+WPC = {"se4_warp_convT_hw_wpc", "se4_warp_convT_hw_wpc_dw", "se4_warp_convT_hw_wpc_dw_a4",
+       "se4_warp_convT_hw_wpc_dw_a4conv"}
 WPC_KEYS = {"w_quant": "int_pc", "w_pc_scale": "free", "w_pc_calib": "max"}
 W_PC_GRID = ["w_pc_frac", "w_pc_mult", "w_pc_exp"]
 
 # Owner 2026-11-30 (README.md): the parent plus acc_headroom_bits 8 in the
 # input_layer group and the grouped convT on the HW path (no convT_plain).
-DW = {"se4_warp_convT_hw_wpc_dw", "se4_warp_convT_hw_wpc_dw_a4"}
+DW = {"se4_warp_convT_hw_wpc_dw", "se4_warp_convT_hw_wpc_dw_a4",
+      "se4_warp_convT_hw_wpc_dw_a4conv"}
 
 # Owner 2026-12-01 (README.md): the parent with int4 activations (mixed
 # precision, weights stay int8 int_pc) in the global block; the input_layer
 # group keeps its int8 image input.
 A4 = {"se4_warp_convT_hw_wpc_dw_a4"}
+
+
+# Owner 2026-12-01: the parent with the regular convs (CONVS but the
+# input_layer one) in a group `conv_a4` = the global block with int4 acts;
+# convT (dense and grouped) and the input layer stay int8.
+A4CONV = {"se4_warp_convT_hw_wpc_dw_a4conv"}
+
+
+def _without_a4conv(cfg):
+    c = copy.deepcopy(cfg)
+    g = c["groups"].pop("conv_a4")
+    assert g["a_elem_format"] == "int4"
+    g["a_elem_format"] = "int8"
+    assert g == c["mx_specs"]
+    names = [l["name"] for l in c["layers"] if isinstance(l, dict) and l.get("group") == "conv_a4"]
+    assert sorted(names) == sorted(n for n in CONVS if n != "model.feature_pyramid_extractor.convs.0.0.0")
+    c["layers"] = [l["name"] if isinstance(l, dict) and l.get("group") == "conv_a4" else l
+                   for l in c["layers"]]
+    return c
 
 
 def _without_a4(cfg):
@@ -368,6 +390,9 @@ def test_config_is_its_parent_plus_the_named_change(name):
     p_convT, p_warp, p_se4, p_hw = EXPECTED[parent][1:]
     if name in A4:
         assert _without_a4(cfg) == par
+        return
+    if name in A4CONV:
+        assert _without_a4conv(cfg) == par
         return
     if name in DW:
         assert _without_dw(cfg, par) == par
