@@ -69,7 +69,8 @@
         "in_exp_anchor": "max",
         "static_shift_bits": 7,
         "in_mode": "int",
-        "in_int_scale": "free"
+        "in_int_scale": "free",
+        "in_int_format": "uint8"
       }
     },
     "convT_plain": {

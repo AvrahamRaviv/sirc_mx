@@ -37,7 +37,7 @@ from fixed_point.mx_fixed_point_hw import (hw_fxp_conv2d, resolve_out_window_bit
                                            clamp_block_exp, floor_log2, in_exp_on,
                                            dilate_input, PLAParams, pla_bins, pla_multipliers,
                                            block_exp_range, check_block_exp,
-                                           check_static_shift, int_input,
+                                           check_static_shift, int_input, in_int_range, UINT8_IN_FMT,
                                            weight_exp_bits, WEIGHT_ANCHOR_HINT,
                                            reround_low_blocks, zeroed_filters,
                                            w_pc_params, w_pc_quant)
@@ -597,6 +597,11 @@ class MXConv2dHW(MXConv2d):
         raise_over = cfg_early.get('overflow', 'clamp') == 'raise' and hw_eval
         raise_win = overflow_raises(cfg_early, 'out_window') and hw_eval
         int_in = cfg_early.get('in_mode', 'mx') == 'int'
+        # The kernel's input operand format: a uint8 input's codes (to 255) go
+        # through MXINT16, which holds them exactly (MXINT8 would drop the LSB
+        # of codes > 127); its products are those of the HW uint8 x int8.
+        in_fmt = (UINT8_IN_FMT if int_in and in_int_range(cfg_early)[0] == 0
+                  else a_fmt)
         if int_in:
             obs = getattr(self, '_in_scale_obs', None)
             if obs is not None:
@@ -605,7 +610,9 @@ class MXConv2dHW(MXConv2d):
                 self._acc_note("skip:in_scale_sweep")
                 return self._geometry_conv(x, self._hw_weight(), self.bias, dense=True)
             if self.in_scale is not None:
-                x = int_input(x, self.in_scale, check=raise_over, what=f"MXConv2dHW {name}")
+                lo, hi = in_int_range(cfg_early)
+                x = int_input(x, self.in_scale, check=raise_over,
+                              what=f"MXConv2dHW {name}", lo=lo, hi=hi)
             elif getattr(self, '_calibration_state', None) is None:
                 raise RuntimeError(
                     f"MXConv2dHW {name}: in_mode 'int' needs in_scale. Run "
@@ -661,14 +668,14 @@ class MXConv2dHW(MXConv2d):
             # Fake-quant with the NPE blockings so extract_mxint_{xblock,flatten}
             # recover a consistent lattice (and STE grads flow). Activation blocks
             # along W (axis=3); weight flattens each filter [Cin,kH,kW]->1D.
-            qi = quantize_mx_op(bf_in, sp, elem_format=sp['a_elem_format'],
+            qi = quantize_mx_op(bf_in, sp, elem_format=in_fmt,
                                 axes=[3], block_size=bs, **mr)
             flat = bf_w.reshape(bf_w.shape[0], -1)
             flat = quantize_mx_op(flat, sp, elem_format=sp['w_elem_format'],
                                   axes=[1], block_size=bs, **mr)
             qw = flat.reshape(bf_w.shape)
         else:
-            qi = quantize_mx_op(bf_in, sp, elem_format=sp['a_elem_format'], axes=[1], **mr)
+            qi = quantize_mx_op(bf_in, sp, elem_format=in_fmt, axes=[1], **mr)
             qw = quantize_mx_op(bf_w, sp, elem_format=sp['w_elem_format'], axes=[1], **mr)
         qw_eff = None                    # int_pc: q * s_o, the float weight
         if w_pc:
@@ -690,7 +697,7 @@ class MXConv2dHW(MXConv2d):
         # path so downstream layers see sensible activations.
         cal = getattr(self, '_calibration_state', None)
         if cal is not None:
-            cal.update(qi, qw, bs, fmt=a_fmt,
+            cal.update(qi, qw, bs, fmt=in_fmt,
                        act_blockify=act_blockify, weight_blockify=weight_blockify,
                        w_fmt=w_fmt)
             out = self._fp32_blocked_forward(qi, qw if qw_eff is None else qw_eff, bf_bias)
@@ -862,7 +869,7 @@ class MXConv2dHW(MXConv2d):
                 in_extra=geom['in_extra'],
                 backend=cfg['backend'],
                 stats_sink=stats,
-                fmt=a_fmt,
+                fmt=in_fmt,
                 w_fmt=w_fmt,
                 act_blockify=act_blockify,
                 weight_blockify=weight_blockify,

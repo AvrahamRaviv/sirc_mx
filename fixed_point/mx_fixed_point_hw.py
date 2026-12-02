@@ -696,33 +696,44 @@ def check_static_shift(e_qa_out, bits, fmt='int8', what="layer", w_fmt=None):
 
 
 IN_INT_LO, IN_INT_HI = -128, 127   # first-layer int8 input (HW stores 8 bits)
+IN_INT_RANGE = {"int8": (IN_INT_LO, IN_INT_HI), "uint8": (0, 255)}
+# Kernel operand format of a uint8 input: its codes (up to 255) do not fit an
+# MXINT8 mantissa (127); MXINT16 holds every code exactly.
+UINT8_IN_FMT = "int16"
 
 
-def in_int_scale_from_absmax(absmax, mode="free"):
-    """Per-tensor scale of the first-layer int8 input: 'free' max|x| / 127
-    (non-POT, HW allows any), 'pot' the smallest 2^k with max|x| / 2^k <= 127.
-    1.0 for an all-zero input."""
+def in_int_range(cfg):
+    """(lo, hi) codes of an in_mode 'int' input: xblock_accum.in_int_format."""
+    return IN_INT_RANGE[cfg.get("in_int_format", "int8")]
+
+
+def in_int_scale_from_absmax(absmax, mode="free", hi=IN_INT_HI):
+    """Per-tensor scale of the first-layer int input: 'free' max|x| / hi
+    (non-POT, HW allows any), 'pot' the smallest 2^k with max|x| / 2^k <= hi.
+    hi is the top code: 127 (int8), 255 (uint8). 1.0 for an all-zero input."""
     import math
     if not absmax > 0:
         return 1.0
-    s = float(absmax) / IN_INT_HI
+    s = float(absmax) / hi
     return s if mode == "free" else 2.0 ** math.ceil(math.log2(s))
 
 
-def int_input(x, scale, check=False, what="layer"):
-    """q = round(x / scale) (torch.round, as the emulator), the per-tensor int8
-    first-layer input. Out of [-128, 127] raises with `check` (HW keeps 8 bits:
-    a wrap), else clamps. STE: gradient of x / scale."""
+def int_input(x, scale, check=False, what="layer", lo=IN_INT_LO, hi=IN_INT_HI):
+    """q = round(x / scale) (torch.round, as the emulator), the per-tensor
+    first-layer input codes in [lo, hi] (int8 [-128, 127], uint8 [0, 255]).
+    Out of range raises with `check` (HW keeps 8 bits: a wrap), else clamps.
+    STE: gradient of x / scale."""
     xs = x / float(scale)
     with torch.no_grad():
         q = torch.round(xs)
-        bad = (q < IN_INT_LO) | (q > IN_INT_HI)
+        bad = (q < lo) | (q > hi)
         if check and bool(bad.any()):
+            fmt = "uint8" if lo == 0 else "int8"
             raise RuntimeError(
-                f"{what}: {int(bad.sum())} input values outside int8 at scale "
-                f"{float(scale):.6g} (max |x| {float(x.abs().max()):.6g}); HW "
-                f"wraps (PTQ contract violation).")
-        q = q.clamp(IN_INT_LO, IN_INT_HI)
+                f"{what}: {int(bad.sum())} input values outside {fmt} at scale "
+                f"{float(scale):.6g} (x in [{float(x.min()):.6g}, "
+                f"{float(x.max()):.6g}]); HW wraps (PTQ contract violation).")
+        q = q.clamp(lo, hi)
     return xs + (q - xs).detach()
 
 
@@ -1387,6 +1398,8 @@ def acc_bits_formula(m):
     cfg = _get_xblock_cfg(m)
     a_fmt, w_fmt = m.mx_specs["a_elem_format"], m.mx_specs["w_elem_format"]
     m_a = _int_format_params(a_fmt)[0] - 1
+    if cfg.get("in_mode", "mx") == "int":
+        m_a = int(in_int_range(cfg)[1]).bit_length()    # int8 7, uint8 8
     m_w = _int_format_params(w_fmt)[0] - 1
     reg = in_exp_on(cfg)
     span_a = (0 if cfg.get("in_mode", "mx") == "int"
@@ -1510,8 +1523,10 @@ def _sweep_in_scale(model, layers, data_iter, num_batches, forward_fn, force):
                     break
                 _feed(model, batch, forward_fn)
         for m in todo:
-            mode = _get_xblock_cfg(m).get("in_int_scale", "free")
-            m.in_scale = in_int_scale_from_absmax(m._in_scale_obs[0], mode)
+            xcfg = _get_xblock_cfg(m)
+            m.in_scale = in_int_scale_from_absmax(
+                m._in_scale_obs[0], xcfg.get("in_int_scale", "free"),
+                in_int_range(xcfg)[1])
             m._grid_src["in_scale"] = "calib"
     finally:
         for m in todo:

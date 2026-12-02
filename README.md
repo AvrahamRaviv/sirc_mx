@@ -398,7 +398,8 @@ HW-exact switches (all off by default, match the NPE emulator):
 `mant_round: "truncate"`, `overflow: "raise"`, `bias_round: "half_up"`,
 `out_round: "nearest"`, `in_exp_anchor: "min"`, `static_shift_bits: 7`
 (hw_grids `static_shift = -(e_qa_out + 12)`), `in_mode: "int"` (first layer,
-hw_grids `in_scale`). `configs/mx_config_dof_run_hw_exact.json` turns them all
+hw_grids `in_scale`; `in_int_format: "uint8"` takes the image as codes 0..255,
+scale max|x| / 255, every code exact in the kernel; default `"int8"`, -128..127). `configs/mx_config_dof_run_hw_exact.json` turns them all
 on. `overflow: "raise"` raises in eval on an accumulator, window, exponent
 register or int input overflow. `overflow_saturate: ["out_window"]` (needs
 `overflow: "raise"`; on in the HW-exact configs) saturates the window instead,

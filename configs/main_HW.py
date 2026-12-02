@@ -303,6 +303,10 @@ def _hw_setup(case, cfg, x, w_conv):
     m_off = mantissa_offset(mx_type)
     s_shift = int(grid.get("static_shift", 0))     # PCU static shift (M7)
     if case.get("input_layer"):
+        if isinstance(xa, dict) and xa.get("in_int_format", "int8") != "int8":
+            raise NotImplementedError(
+                f"HW sim: xblock_accum in_int_format {xa['in_int_format']!r} is "
+                f"not wired to their input quantizer; run the lib (main_ALG)")
         # first layer (M8): their input_mx_quantizer, x_int = round(x * 2^cal),
         # zero shared exponent. cal from the config's in_scale (POT only:
         # their code scales by 2^cal). The lib folds in_scale into the weights,

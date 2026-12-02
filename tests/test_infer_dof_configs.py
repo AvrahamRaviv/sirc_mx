@@ -181,8 +181,10 @@ def _without_dw(cfg, par):
 
 
 def _without_wpc(cfg):
-    """`cfg` with the per-channel weight change taken out (anchor back to 'min')."""
+    """`cfg` with the per-channel weight change taken out (anchor back to 'min')
+    and the uint8 image input with it (HW guideline 2026-12-02)."""
     c = copy.deepcopy(cfg)
+    assert c["groups"]["input_layer"]["xblock_accum"].pop("in_int_format") == "uint8"
     for path in SE1W_BLOCKS:
         d = c
         for k in path:
