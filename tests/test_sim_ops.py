@@ -1631,3 +1631,30 @@ def test_se1_hw_refuses_depthwise():
     c["params"]["groups"] = 4
     with pytest.raises(NotImplementedError, match="w_exp_bits"):
         HW.run(c, SE1)
+
+
+def test_alg_decodes_uint8_input_layer(tmp_path):
+    """A uint8 first layer (in_int_format) feeds its codes (to 255) through an
+    MXINT16 operand; the ALG taps decode that operand at 16 bits, not the
+    int8 a_elem_format (which asserted 'not on the MXINT lattice')."""
+    import subprocess
+    here = os.path.join(os.path.dirname(__file__), "..", "configs")
+    raw = json.load(open(os.path.join(here, "infer_dof", "se4_warp_convT_hw_wpc_dw.json")))
+    raw["mx_specs"]["xblock_accum"] = dict(raw["groups"]["input_layer"]["xblock_accum"])
+    assert raw["mx_specs"]["xblock_accum"]["in_int_format"] == "uint8"
+    base, out = tmp_path / "base.json", tmp_path / "sim.json"
+    base.write_text(json.dumps(raw))
+    subprocess.run([sys.executable, os.path.join(here, "gen_hw_grids.py"), "--base", str(base),
+                    "--out", str(out), "--cases", "conv3x3_in"], check=True,
+                   capture_output=True, cwd=here)
+    cfg = SC.load_config(str(out))
+    case = C.build("conv3x3_in")
+    taps = ALG.run(case, cfg)
+    a = taps["a_int"]
+    assert a.dtype == torch.int16 and int(a.min()) >= 0
+    # the decoded operand, back to codes: every one an integer in [0, 255]
+    codes = a.double() * 2.0 ** (taps["a_exp"].double().repeat_interleave(C.BS, -1)[..., :a.shape[-1]]
+                                 - 127 - 14)
+    sc = cfg["hw_grids"]["conv3x3_in"]["in_scale"]
+    assert torch.equal(codes, codes.round()) and float(codes.max()) <= 255
+    assert torch.allclose(codes * sc, (case["x"].double() / sc).round().clamp(0, 255) * sc)

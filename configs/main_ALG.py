@@ -49,6 +49,8 @@ for p in (_HERE, _ROOT, os.path.dirname(_ROOT)):
 from mx_quantizer import MXQuantizer
 from mx_layers_blocked import MXConv2dHW
 from fixed_point.fxp_quant import fxp_step, normalize_out_quant
+from fixed_point.mx_fixed_point import _get_xblock_cfg
+from fixed_point.mx_fixed_point_hw import UINT8_IN_FMT, in_int_range
 
 import cases as C
 import sim_cli as CLI
@@ -127,11 +129,15 @@ def _mbits(fmt):
     return int(fmt[3:])
 
 
-def _dec(sp, which):
+def _dec(sp, which, mod=None):
     """mx_decode widths from the layer's mx_specs: block size, mantissa bits
     of the a/w format, shared-exponent bits (scale_bits)."""
+    fmt = sp[f"{which}_elem_format"]
+    xa = _get_xblock_cfg(mod if mod is not None else sp)
+    if which == "a" and xa.get("in_mode") == "int" and in_int_range(xa)[0] == 0:
+        fmt = UINT8_IN_FMT              # uint8 codes ride an MXINT16 operand
     return {"bs": int(sp["block_size"]),
-            "mbits": _mbits(sp[f"{which}_elem_format"]),
+            "mbits": _mbits(fmt),
             "scale_bits": int(sp["scale_bits"])}
 
 
@@ -155,7 +161,8 @@ def mx_decode(q, axis, bs=C.BS, mbits=8, scale_bits=8):
     mant = xb * 2.0 ** (mbits - 2 - E)
     assert bool((mant == mant.round()).all()), "not on the MXINT lattice"
 
-    mant = mant.reshape(x.shape)[..., :n].movedim(-1, axis).to(torch.int8)
+    mant = mant.reshape(x.shape)[..., :n].movedim(-1, axis).to(
+        torch.int8 if mbits <= 8 else torch.int16)
     code = (E.squeeze(-1) + emax).to(torch.int16).movedim(-1, axis)
     return mant.contiguous(), code.contiguous()
 
@@ -216,7 +223,7 @@ def conv(case, cfg, taps):
     tap(taps, "x", x)
     tap(taps, "w", w)
     # activation: blocks along W
-    a_int, a_exp = mx_decode(mod._last_qi, axis=3, **_dec(sp, "a"))
+    a_int, a_exp = mx_decode(mod._last_qi, axis=3, **_dec(sp, "a", mod))
     tap(taps, "a_int", a_int)           # [B, Cin, H, W]
     tap(taps, "a_exp", a_exp)           # [B, Cin, H, ceil(W/bs)]
     # weight: each filter flattened to [Cin*kH*kW] (C-major), blocks along it
@@ -338,7 +345,7 @@ def convt(case, cfg, taps):
             out = mod(x)
         tap(taps, "x", x)
         tap(taps, "w", w)
-        a_int, a_exp = mx_decode(mod._last_qi, axis=3, **_dec(sp, "a"))
+        a_int, a_exp = mx_decode(mod._last_qi, axis=3, **_dec(sp, "a", mod))
         tap(taps, "a_int", a_int)
         tap(taps, "a_exp", a_exp)
         wc = mod._last_qw
